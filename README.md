@@ -54,9 +54,25 @@ npm run dev
 
 ---
 
+## 生产环境一键部署（Docker Compose）
+
+在已安装 Docker 的医院内网服务器或云主机上，4 步即可拉起完整生产集群（PostgreSQL 16 + FastAPI/OR-Tools + Nginx）：
+
+```bash
+git clone https://github.com/xxzzh/nurse-schedule.git
+cd nurse-schedule
+cp .env.example .env   # 修改数据库密码与 JWT_SECRET
+docker compose up -d --build
+```
+
+详细运维、HTTPS 接入与数据库定时备份命令见：[生产环境一键部署与运维手册](docs/05-production-deployment.md)。
+
+---
+
 ## 设计与技术文档索引
 
 1. [真实医院排班场景与业务深度研讨](docs/01-real-world-analysis.md)
 2. [PostgreSQL 生产级数据库建表 DDL](docs/02-database-schema.sql)
 3. [核心 API 接口规范、权限矩阵与并发状态机](docs/03-api-and-statemachine.md)
 4. [排班有效性及人性化深度审查规范](docs/04-audit-and-humanity-spec.md)
+5. [生产环境一键部署与运维手册 (Docker Compose)](docs/05-production-deployment.md)
