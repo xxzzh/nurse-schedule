@@ -1,0 +1,834 @@
+from __future__ import annotations
+
+from datetime import date
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.concurrency import dept_lock_manager
+from app.core.security import hash_password, require_roles
+from app.db.session import get_db
+from app.engine import audit_schedule, compute_emergency_swap_plans, generate_schedule
+from app.engine.validator import check_nurse_window_constraints
+from app.models.orm import (
+    AuditReportRecord,
+    Department,
+    NurseProfile,
+    NurseUnavailability,
+    NurseWorkLedger,
+    ScheduleAuditLog,
+    SchedulePlan,
+    ScheduleSlot,
+    SwapRequest,
+    User,
+    utcnow,
+)
+from app.schemas.api import (
+    DeptPolicyUpdate,
+    GeneratePlanRequest,
+    NurseCreateRequest,
+    NurseProfileManageItem,
+    NurseProfileUpdate,
+    SlotManualUpdateRequest,
+    SwapApproveRequest,
+    SwapRejectRequest,
+    UnavailabilityCreate,
+)
+from app.services.engine_adapter import (
+    load_dept_nurses,
+    load_dept_policy,
+    load_plan_slots_dto,
+    load_shift_templates,
+    load_unavailabilities,
+    refresh_plan_snapshot_hash,
+    save_audit_report,
+    serialize_audit_report,
+    serialize_swap_plan,
+)
+from app.services.notification_hub import enqueue_notification
+
+router = APIRouter(prefix="/api/v1/manage", tags=["护士长及管理工作台"])
+SHIFT_CN = {"D": "白班", "E": "小夜班", "N": "大夜班"}
+
+
+# ==================== 1. 科室策略配置 ====================
+@router.get("/policy")
+def get_dept_policy(
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    dept = db.get(Department, current_user.dept_id)
+    templates = load_shift_templates(db, current_user.dept_id)
+    return {
+        "dept_id": dept.id,  # type: ignore[union-attr]
+        "dept_name": dept.name,  # type: ignore[union-attr]
+        "schedule_policy": dept.schedule_policy,  # type: ignore[union-attr]
+        "shift_templates": [
+            {
+                "shift_code": t.shift_code,
+                "shift_name": t.shift_name,
+                "time_window": f"{t.start_hour:02d}:00 - {t.end_hour:02d}:00",
+                "required_count": t.required_count,
+                "min_senior_count": t.min_senior_count,
+                "min_total_capability": t.min_total_capability,
+                "workload_weight": t.workload_weight,
+            }
+            for t in templates.values()
+        ],
+    }
+
+
+@router.put("/policy")
+def update_dept_policy(
+    body: DeptPolicyUpdate,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    dept = db.get(Department, current_user.dept_id)
+    if dept is None:
+        raise HTTPException(status_code=404, detail="科室不存在")
+    new_policy = dict(dept.schedule_policy or {})
+    new_policy.update(body.model_dump())
+    dept.schedule_policy = new_policy
+    db.add(ScheduleAuditLog(dept_id=dept.id, actor_id=current_user.id, action="UPDATE_POLICY", target_type="department", target_id=dept.id, detail=new_policy))
+    db.commit()
+    return {"ok": True, "schedule_policy": dept.schedule_policy}
+
+
+# ==================== 2. 护士全维档案与能力/年龄标记 ====================
+@router.get("/nurses", response_model=list[NurseProfileManageItem])
+def list_dept_nurses(
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> list[NurseProfileManageItem]:
+    dept = db.get(Department, current_user.dept_id)
+    policy = load_dept_policy(dept)  # type: ignore[arg-type]
+    nurses_dto = load_dept_nurses(db, current_user.dept_id)
+    users_map = {
+        u.id: u
+        for u in db.scalars(select(User).where(User.dept_id == current_user.dept_id, User.role == "NURSE")).all()
+    }
+    profs_map = {
+        p.user_id: p
+        for p in db.scalars(select(NurseProfile).where(NurseProfile.user_id.in_(list(users_map.keys())))).all()
+    }
+
+    items: list[NurseProfileManageItem] = []
+    for dto in nurses_dto:
+        u = users_map[dto.nurse_id]
+        p = profs_map[dto.nurse_id]
+        items.append(
+            NurseProfileManageItem(
+                user_id=dto.nurse_id,
+                employee_no=dto.employee_no,
+                full_name=dto.full_name,
+                phone=u.phone,
+                age=dto.age,
+                years_of_service=dto.years_of_service,
+                nursing_level=dto.nursing_level,
+                emergency_skill=dto.emergency_skill,
+                workload_capacity=dto.workload_capacity,
+                communication_skill=dto.communication_skill,
+                capability_score=dto.capability_score,
+                can_mentor=dto.can_mentor,
+                is_pregnant=dto.is_pregnant,
+                is_lactating=dto.is_lactating,
+                no_night_shift=dto.no_night_shift,
+                is_recovery=dto.is_recovery,
+                recovery_until=dto.recovery_until,
+                is_float_pool=dto.is_float_pool,
+                commute_minutes=dto.commute_minutes,
+                recent_urgent_cover_cnt=dto.recent_urgent_cover_cnt,
+                ledger_balance_hours=dto.ledger_balance_hours,
+                care_tags=dto.care_tags(policy),
+                head_nurse_notes=p.head_nurse_notes,
+            )
+        )
+    return items
+
+
+@router.post("/nurses", response_model=NurseProfileManageItem)
+def create_nurse(
+    body: NurseCreateRequest,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> NurseProfileManageItem:
+    if db.scalar(select(User).where(User.employee_no == body.employee_no.strip())) is not None:
+        raise HTTPException(status_code=409, detail="该工号已存在")
+
+    u = User(
+        employee_no=body.employee_no.strip(),
+        password_hash=hash_password(body.password),
+        full_name=body.full_name.strip(),
+        phone=body.phone,
+        role="NURSE",
+        dept_id=current_user.dept_id,
+    )
+    db.add(u)
+    db.flush()
+    p = NurseProfile(user_id=u.id, updated_by=current_user.id, **body.profile.model_dump())
+    db.add(p)
+    db.add(ScheduleAuditLog(dept_id=current_user.dept_id, actor_id=current_user.id, action="CREATE_NURSE", target_type="user", target_id=u.id, detail={"employee_no": u.employee_no}))
+    db.commit()
+
+    all_items = list_dept_nurses(current_user=current_user, db=db)
+    return next(i for i in all_items if i.user_id == u.id)
+
+
+@router.put("/nurses/{nurse_id}/profile", response_model=NurseProfileManageItem)
+def update_nurse_profile(
+    nurse_id: int,
+    body: NurseProfileUpdate,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> NurseProfileManageItem:
+    user = db.get(User, nurse_id)
+    if user is None or user.dept_id != current_user.dept_id or user.role != "NURSE":
+        raise HTTPException(status_code=404, detail="本病区未找到该护士")
+    prof = db.get(NurseProfile, nurse_id)
+    if prof is None:
+        raise HTTPException(status_code=404, detail="护士画像不存在")
+
+    for k, v in body.model_dump().items():
+        setattr(prof, k, v)
+    prof.updated_by = current_user.id
+    db.add(ScheduleAuditLog(dept_id=current_user.dept_id, actor_id=current_user.id, action="UPDATE_PROFILE", target_type="nurse_profile", target_id=nurse_id, detail=body.model_dump(mode="json")))
+    db.commit()
+
+    all_items = list_dept_nurses(current_user=current_user, db=db)
+    return next(i for i in all_items if i.user_id == nurse_id)
+
+
+@router.post("/nurses/{nurse_id}/unavailability")
+def add_nurse_unavailability(
+    nurse_id: int,
+    body: UnavailabilityCreate,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    user = db.get(User, nurse_id)
+    if user is None or user.dept_id != current_user.dept_id:
+        raise HTTPException(status_code=404, detail="护士不存在")
+    existing = db.scalar(
+        select(NurseUnavailability).where(
+            NurseUnavailability.nurse_id == nurse_id,
+            NurseUnavailability.target_date == body.target_date,
+            NurseUnavailability.shift_code == body.shift_code,
+        )
+    )
+    if existing:
+        existing.reason_type = body.reason_type
+        existing.is_hard_constraint = body.is_hard_constraint
+    else:
+        db.add(
+            NurseUnavailability(
+                nurse_id=nurse_id,
+                target_date=body.target_date,
+                shift_code=body.shift_code,
+                reason_type=body.reason_type,
+                is_hard_constraint=body.is_hard_constraint,
+                approved_by=current_user.id,
+            )
+        )
+    db.commit()
+    return {"ok": True}
+
+
+# ==================== 3. 智能排班、手工微调与双维审查 ====================
+@router.get("/plans")
+def list_schedule_plans(
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    plans = db.scalars(
+        select(SchedulePlan)
+        .where(SchedulePlan.dept_id == current_user.dept_id)
+        .order_by(SchedulePlan.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": p.id,
+            "plan_name": p.plan_name,
+            "start_date": p.start_date.isoformat(),
+            "end_date": p.end_date.isoformat(),
+            "status": p.status,
+            "dept_version_hash": p.dept_version_hash,
+            "last_audit_score": p.last_audit_score,
+            "last_audit_passed": p.last_audit_passed,
+            "published_at": p.published_at.isoformat() if p.published_at else None,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+        }
+        for p in plans
+    ]
+
+
+@router.post("/plans/generate")
+def generate_new_plan(
+    body: GeneratePlanRequest,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    if body.end_date < body.start_date:
+        raise HTTPException(status_code=400, detail="结束日期不能早于开始日期")
+    if (body.end_date - body.start_date).days > 31:
+        raise HTTPException(status_code=400, detail="单次排班周期最长支持 31 天")
+
+    with dept_lock_manager.acquire(current_user.dept_id):
+        dept = db.get(Department, current_user.dept_id)
+        policy = load_dept_policy(dept)  # type: ignore[arg-type]
+        templates = load_shift_templates(db, current_user.dept_id)
+        nurses_dto = load_dept_nurses(db, current_user.dept_id)
+        unavails = load_unavailabilities(db, [n.nurse_id for n in nurses_dto], body.start_date, body.end_date)
+
+        gen = generate_schedule(
+            nurses=nurses_dto,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            policy=policy,
+            templates=templates,
+            unavailabilities=unavails,
+            max_time_seconds=body.max_time_seconds,
+        )
+        if gen.status not in ("OPTIMAL", "FEASIBLE"):
+            raise HTTPException(status_code=422, detail=gen.message)
+
+        plan = SchedulePlan(
+            dept_id=current_user.dept_id,
+            plan_name=body.plan_name,
+            start_date=body.start_date,
+            end_date=body.end_date,
+            status="DRAFT",
+            created_by=current_user.id,
+        )
+        db.add(plan)
+        db.flush()
+
+        for sl in gen.slots:
+            db.add(
+                ScheduleSlot(
+                    plan_id=plan.id,
+                    dept_id=current_user.dept_id,
+                    nurse_id=sl.nurse_id,
+                    shift_date=sl.shift_date,
+                    shift_code=sl.shift_code,
+                    status="ACTIVE",
+                    source_type="AUTO",
+                )
+            )
+        db.flush()
+        refresh_plan_snapshot_hash(db, plan)
+
+        # Immediately run dual-dimension validity + humanity audit
+        report = audit_schedule(nurses_dto, gen.slots, body.start_date, body.end_date, policy=policy, templates=templates, unavailabilities=unavails)
+        save_audit_report(db, plan, report, triggered_by=current_user.id)
+        db.add(ScheduleAuditLog(dept_id=current_user.dept_id, actor_id=current_user.id, action="GENERATE_PLAN", target_type="schedule_plan", target_id=plan.id, detail={"solve_ms": gen.solve_time_ms, "grade": report.grade, "score": report.humanity_score}))
+        db.commit()
+
+        return {
+            "plan_id": plan.id,
+            "solver_status": gen.status,
+            "solve_time_ms": gen.solve_time_ms,
+            "message": gen.message,
+            "audit": serialize_audit_report(report),
+        }
+
+
+@router.get("/plans/{plan_id}")
+def get_plan_detail(
+    plan_id: int,
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    plan = db.get(SchedulePlan, plan_id)
+    if plan is None or plan.dept_id != current_user.dept_id:
+        raise HTTPException(status_code=404, detail="排班计划不存在")
+
+    slots = db.scalars(
+        select(ScheduleSlot)
+        .where(ScheduleSlot.plan_id == plan.id, ScheduleSlot.status.in_(["ACTIVE", "REST_APPROVED"]))
+        .order_by(ScheduleSlot.shift_date.asc(), ScheduleSlot.shift_code.asc(), ScheduleSlot.nurse_id.asc())
+    ).all()
+    nurses_map = {
+        u.id: u
+        for u in db.scalars(select(User).where(User.dept_id == current_user.dept_id, User.role == "NURSE")).all()
+    }
+    latest_audit = db.scalar(
+        select(AuditReportRecord)
+        .where(AuditReportRecord.plan_id == plan.id)
+        .order_by(AuditReportRecord.created_at.desc())
+        .limit(1)
+    )
+
+    return {
+        "plan": {
+            "id": plan.id,
+            "plan_name": plan.plan_name,
+            "start_date": plan.start_date.isoformat(),
+            "end_date": plan.end_date.isoformat(),
+            "status": plan.status,
+            "dept_version_hash": plan.dept_version_hash,
+            "last_audit_score": plan.last_audit_score,
+            "last_audit_passed": plan.last_audit_passed,
+            "published_at": plan.published_at.isoformat() if plan.published_at else None,
+        },
+        "slots": [
+            {
+                "id": s.id,
+                "nurse_id": s.nurse_id,
+                "nurse_name": nurses_map[s.nurse_id].full_name if s.nurse_id in nurses_map else "",
+                "shift_date": s.shift_date.isoformat(),
+                "shift_code": s.shift_code,
+                "status": s.status,
+                "is_locked": s.is_locked,
+                "source_type": s.source_type,
+                "version": s.version,
+            }
+            for s in slots
+        ],
+        "latest_audit": {
+            "is_valid": latest_audit.is_valid,
+            "hard_violation_cnt": latest_audit.hard_violation_cnt,
+            "warning_cnt": latest_audit.warning_cnt,
+            "humanity_score": latest_audit.humanity_score,
+            "grade": latest_audit.grade,
+            "dimension_scores": latest_audit.dimension_scores,
+            "violations": latest_audit.violations,
+            "nurse_wellbeing": latest_audit.nurse_wellbeing,
+            "suggestions": latest_audit.suggestions,
+        } if latest_audit else None,
+    }
+
+
+@router.patch("/slots/{slot_id}")
+def update_slot_manually(
+    slot_id: int,
+    body: SlotManualUpdateRequest,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Head Nurse manual edit/lock with Optimistic Concurrency Control (version CAS)."""
+    with dept_lock_manager.acquire(current_user.dept_id):
+        slot = db.get(ScheduleSlot, slot_id)
+        if slot is None or slot.dept_id != current_user.dept_id:
+            raise HTTPException(status_code=404, detail="班次槽位不存在")
+        if slot.version != body.expected_version:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"并发版本冲突：该班次已被他人修改（当前版本 v{slot.version}，请刷新后重试）",
+            )
+
+        if body.nurse_id is not None:
+            target_u = db.get(User, body.nurse_id)
+            if target_u is None or target_u.dept_id != current_user.dept_id or target_u.role != "NURSE":
+                raise HTTPException(status_code=400, detail="目标护士无效")
+            slot.nurse_id = body.nurse_id
+            slot.source_type = "MANUAL"
+        if body.shift_code is not None:
+            slot.shift_code = body.shift_code
+            slot.source_type = "MANUAL"
+        if body.is_locked is not None:
+            slot.is_locked = body.is_locked
+
+        slot.version += 1
+        plan = db.get(SchedulePlan, slot.plan_id)
+        db.flush()
+        refresh_plan_snapshot_hash(db, plan)  # type: ignore[arg-type]
+
+        # Re-audit automatically so Head Nurse gets instant feedback on whether manual edit broke any hard/humanity rule
+        dept = db.get(Department, current_user.dept_id)
+        policy = load_dept_policy(dept)  # type: ignore[arg-type]
+        templates = load_shift_templates(db, current_user.dept_id)
+        nurses_dto = load_dept_nurses(db, current_user.dept_id)
+        slots_dto = load_plan_slots_dto(db, plan.id)  # type: ignore[union-attr]
+        unavails = load_unavailabilities(db, [n.nurse_id for n in nurses_dto], plan.start_date, plan.end_date)  # type: ignore[union-attr]
+        report = audit_schedule(nurses_dto, slots_dto, plan.start_date, plan.end_date, policy=policy, templates=templates, unavailabilities=unavails)  # type: ignore[union-attr]
+        save_audit_report(db, plan, report, triggered_by=current_user.id)  # type: ignore[arg-type]
+        db.commit()
+
+        return {"ok": True, "slot_version": slot.version, "audit": serialize_audit_report(report)}
+
+
+@router.post("/plans/{plan_id}/audit")
+def run_plan_audit(
+    plan_id: int,
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    plan = db.get(SchedulePlan, plan_id)
+    if plan is None or plan.dept_id != current_user.dept_id:
+        raise HTTPException(status_code=404, detail="排班计划不存在")
+    dept = db.get(Department, current_user.dept_id)
+    policy = load_dept_policy(dept)  # type: ignore[arg-type]
+    templates = load_shift_templates(db, current_user.dept_id)
+    nurses_dto = load_dept_nurses(db, current_user.dept_id)
+    slots_dto = load_plan_slots_dto(db, plan.id)
+    unavails = load_unavailabilities(db, [n.nurse_id for n in nurses_dto], plan.start_date, plan.end_date)
+
+    report = audit_schedule(nurses_dto, slots_dto, plan.start_date, plan.end_date, policy=policy, templates=templates, unavailabilities=unavails)
+    save_audit_report(db, plan, report, triggered_by=current_user.id)
+    db.commit()
+    return serialize_audit_report(report)
+
+
+@router.post("/plans/{plan_id}/publish")
+def publish_plan(
+    plan_id: int,
+    force: bool = Query(False),
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    with dept_lock_manager.acquire(current_user.dept_id):
+        plan = db.get(SchedulePlan, plan_id)
+        if plan is None or plan.dept_id != current_user.dept_id:
+            raise HTTPException(status_code=404, detail="排班计划不存在")
+
+        # Mandatory pre-publish audit gate
+        audit_dict = run_plan_audit(plan_id=plan_id, current_user=current_user, db=db)
+        if not audit_dict["is_valid"] and not force:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"排班审查未通过：存在 {audit_dict['hard_violation_cnt']} 项临床硬违规，已阻断发布。请先修复冲突项。",
+            )
+
+        plan.status = "PUBLISHED"
+        plan.published_at = utcnow()
+        nurses = db.scalars(select(User).where(User.dept_id == current_user.dept_id, User.role == "NURSE", User.is_active == True)).all()  # noqa: E712
+        for n in nurses:
+            enqueue_notification(
+                db=db,
+                recipient_id=n.id,
+                event_type="PLAN_PUBLISHED",
+                title=f"新排班表已发布：{plan.plan_name}",
+                payload={"plan_id": plan.id, "start_date": plan.start_date.isoformat(), "end_date": plan.end_date.isoformat()},
+            )
+        db.commit()
+        return {"ok": True, "status": plan.status, "audit": audit_dict}
+
+
+# ==================== 4. 突发请假实时接警与原子化并发审批 ====================
+@router.get("/swap-requests")
+def list_dept_swap_requests(
+    status_filter: str | None = Query(None, alias="status"),
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    stmt = (
+        select(SwapRequest)
+        .where(SwapRequest.dept_id == current_user.dept_id)
+        .order_by(SwapRequest.created_at.desc())
+    )
+    if status_filter:
+        stmt = stmt.where(SwapRequest.status == status_filter)
+    reqs = db.scalars(stmt).all()
+    users_map = {u.id: u for u in db.scalars(select(User).where(User.dept_id == current_user.dept_id)).all()}
+    plans_map = {p.id: p for p in db.scalars(select(SchedulePlan).where(SchedulePlan.dept_id == current_user.dept_id)).all()}
+
+    out: list[dict] = []
+    for r in reqs:
+        slot = db.get(ScheduleSlot, r.target_slot_id)
+        plan = plans_map.get(r.plan_id)
+        is_stale = bool(plan and r.snapshot_hash and plan.dept_version_hash != r.snapshot_hash and r.status in ("CALCULATED", "NO_SOLUTION"))
+        out.append(
+            {
+                "id": r.id,
+                "plan_id": r.plan_id,
+                "applicant_id": r.applicant_id,
+                "applicant_name": users_map[r.applicant_id].full_name if r.applicant_id in users_map else "",
+                "target_slot_id": r.target_slot_id,
+                "target_date": slot.shift_date.isoformat() if slot else None,
+                "target_shift_code": slot.shift_code if slot else None,
+                "target_shift_name": SHIFT_CN.get(slot.shift_code, "") if slot else "",
+                "urgency_level": r.urgency_level,
+                "reason": r.reason,
+                "status": r.status,
+                "is_snapshot_stale": is_stale,
+                "candidate_plans": r.candidate_plans,
+                "selected_plan_idx": r.selected_plan_idx,
+                "review_comment": r.review_comment,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+                "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
+            }
+        )
+    return out
+
+
+@router.post("/swap-requests/{swap_id}/recalculate")
+def recalculate_swap_candidates(
+    swap_id: int,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Recompute fresh Top-3 replacement plans when underlying schedule changed (stale snapshot)."""
+    with dept_lock_manager.acquire(current_user.dept_id):
+        req = db.get(SwapRequest, swap_id)
+        if req is None or req.dept_id != current_user.dept_id:
+            raise HTTPException(status_code=404, detail="申请不存在")
+        if req.status not in ("PENDING", "CALCULATED", "NO_SOLUTION"):
+            raise HTTPException(status_code=400, detail="当前状态不可重算")
+
+        slot = db.get(ScheduleSlot, req.target_slot_id)
+        plan = db.get(SchedulePlan, req.plan_id)
+        dept = db.get(Department, current_user.dept_id)
+        policy = load_dept_policy(dept)  # type: ignore[arg-type]
+        templates = load_shift_templates(db, current_user.dept_id)
+        nurses_dto = load_dept_nurses(db, current_user.dept_id)
+        all_slots_dto = load_plan_slots_dto(db, plan.id)  # type: ignore[union-attr]
+        unavails = load_unavailabilities(db, [n.nurse_id for n in nurses_dto], plan.start_date, plan.end_date)  # type: ignore[union-attr]
+
+        applicant_dto = next(n for n in nurses_dto if n.nurse_id == req.applicant_id)
+        target_slot_dto = next((s for s in all_slots_dto if s.slot_id == slot.id), None)  # type: ignore[union-attr]
+        if target_slot_dto is None:
+            raise HTTPException(status_code=409, detail="目标班次已失效")
+
+        new_plans = compute_emergency_swap_plans(
+            applicant=applicant_dto,
+            target_slot=target_slot_dto,
+            nurses=nurses_dto,
+            all_slots=all_slots_dto,
+            plan_start_date=plan.start_date,  # type: ignore[union-attr]
+            plan_end_date=plan.end_date,  # type: ignore[union-attr]
+            policy=policy,
+            templates=templates,
+            unavailabilities=unavails,
+            urgency_level=req.urgency_level,
+            max_plans=3,
+        )
+        req.candidate_plans = [serialize_swap_plan(p) for p in new_plans]
+        req.snapshot_hash = plan.dept_version_hash  # type: ignore[union-attr]
+        req.status = "CALCULATED" if any(p.alert_level == "GREEN" for p in new_plans) else "NO_SOLUTION"
+        req.version += 1
+        db.commit()
+        return {"ok": True, "status": req.status, "candidate_plans": req.candidate_plans}
+
+
+@router.post("/swap-requests/{swap_id}/approve")
+def approve_swap_request(
+    swap_id: int,
+    body: SwapApproveRequest,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Concurrency-safe atomic emergency swap approval:
+    1. Acquire department mutex lock (prevents concurrent double-assignment of the same cover nurse).
+    2. Guard idempotent state transition (only CALCULATED / NO_SOLUTION can become APPROVED).
+    3. Verify snapshot hash + run post-check sliding-window validator if snapshot drifted.
+    4. Atomically apply slot mutations (relieve applicant -> rest, assign cover, assign makeup/comp-off),
+       record double-entry NurseWorkLedger, bump urgent cover counter, enqueue Outbox notifications,
+       and refresh plan snapshot hash & audit score.
+    """
+    with dept_lock_manager.acquire(current_user.dept_id):
+        req = db.get(SwapRequest, swap_id)
+        if req is None or req.dept_id != current_user.dept_id:
+            raise HTTPException(status_code=404, detail="调班申请不存在")
+        if req.status not in ("CALCULATED", "NO_SOLUTION"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"该申请已被处理（当前状态：{req.status}），防止重复审批",
+            )
+
+        if not req.candidate_plans or body.selected_plan_idx >= len(req.candidate_plans):
+            raise HTTPException(status_code=400, detail="所选调班方案序号无效")
+
+        chosen = req.candidate_plans[body.selected_plan_idx]
+        plan = db.get(SchedulePlan, req.plan_id)
+        dept = db.get(Department, current_user.dept_id)
+        policy = load_dept_policy(dept)  # type: ignore[arg-type]
+        nurses_dto = load_dept_nurses(db, current_user.dept_id)
+        nurses_dto_map = {n.nurse_id: n for n in nurses_dto}
+
+        # Verify target slot is still active
+        target_slot = db.get(ScheduleSlot, req.target_slot_id)
+        if target_slot is None or target_slot.status != "ACTIVE":
+            raise HTTPException(status_code=409, detail="目标班次已变更，请刷新列表")
+
+        # Snapshot drift & concurrency secondary validation
+        if plan.dept_version_hash != req.snapshot_hash:  # type: ignore[union-attr]
+            # Validate whether chosen mutations still satisfy all involved nurses' hard constraints
+            current_slots = load_plan_slots_dto(db, plan.id)  # type: ignore[union-attr]
+            unavails = load_unavailabilities(db, list(nurses_dto_map.keys()), plan.start_date, plan.end_date)  # type: ignore[union-attr]
+            allow_override = (policy.max_consecutive_days + 1) if chosen.get("strategy_level") == "YELLOW_OVERRIDE" else None
+
+            # Simulate mutations in memory
+            from app.engine.types import SlotDTO
+            sim_slots = list(current_slots)
+            for m in chosen["mutations"]:
+                m_date = date.fromisoformat(m["shift_date"])
+                if m["action"] in ("RELIEVE_TO_REST", "CANCEL_FOR_COMP"):
+                    matched = [s for s in sim_slots if s.status == "ACTIVE" and s.nurse_id == m["nurse_id"] and s.shift_date == m_date and s.shift_code == m["shift_code"]]
+                    if not matched:
+                        raise HTTPException(status_code=409, detail="底层排班已变动（原班次已被调整），请点击“重算最新方案”后再审批")
+                    matched[0].status = "CANCELLED"
+                elif m["action"] in ("ASSIGN_COVER", "ASSIGN_MAKEUP"):
+                    sim_slots.append(SlotDTO(m["nurse_id"], m_date, m["shift_code"], status="ACTIVE"))
+
+            for nid in chosen.get("involved_nurse_ids", []):
+                if nid in nurses_dto_map:
+                    n_s = [s for s in sim_slots if s.nurse_id == nid and s.status == "ACTIVE"]
+                    errs = check_nurse_window_constraints(nurses_dto_map[nid], n_s, policy, unavails, allow_consecutive_override=allow_override)
+                    if errs:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"并发冲突：底层排班已被其他审批更新，执行此方案将导致冲突（{errs[0]}）。请点击“重算最新方案”。",
+                        )
+
+        # Apply mutations atomically inside DB transaction
+        for m in chosen["mutations"]:
+            m_date = date.fromisoformat(m["shift_date"])
+            action = m["action"]
+            if action in ("RELIEVE_TO_REST", "CANCEL_FOR_COMP"):
+                slot_row = db.scalar(
+                    select(ScheduleSlot).where(
+                        ScheduleSlot.plan_id == plan.id,  # type: ignore[union-attr]
+                        ScheduleSlot.nurse_id == m["nurse_id"],
+                        ScheduleSlot.shift_date == m_date,
+                        ScheduleSlot.shift_code == m["shift_code"],
+                        ScheduleSlot.status == "ACTIVE",
+                    )
+                )
+                if slot_row is None:
+                    raise HTTPException(status_code=409, detail="并发冲突：目标班次已被变更，请重算方案")
+                slot_row.status = "REST_APPROVED" if action == "RELIEVE_TO_REST" else "CANCELLED"
+                slot_row.related_swap_id = req.id
+                slot_row.version += 1
+            elif action in ("ASSIGN_COVER", "ASSIGN_MAKEUP"):
+                # Hard double-booking guard inside transaction
+                dup = db.scalar(
+                    select(ScheduleSlot).where(
+                        ScheduleSlot.plan_id == plan.id,  # type: ignore[union-attr]
+                        ScheduleSlot.nurse_id == m["nurse_id"],
+                        ScheduleSlot.shift_date == m_date,
+                        ScheduleSlot.status == "ACTIVE",
+                    )
+                )
+                if dup is not None:
+                    raise HTTPException(status_code=409, detail=f"并发防重拦截：护士 {m['nurse_name']} 在 {m_date} 已有班次，请重算方案")
+                db.add(
+                    ScheduleSlot(
+                        plan_id=plan.id,  # type: ignore[union-attr]
+                        dept_id=current_user.dept_id,
+                        nurse_id=m["nurse_id"],
+                        shift_date=m_date,
+                        shift_code=m["shift_code"],
+                        status="ACTIVE",
+                        is_locked=True,
+                        source_type="URGENT_COVER" if action == "ASSIGN_COVER" else "MAKEUP_SHIFT",
+                        related_swap_id=req.id,
+                    )
+                )
+
+        # Write double-entry work ledger
+        for le in chosen.get("ledger_effects", []):
+            db.add(
+                NurseWorkLedger(
+                    dept_id=current_user.dept_id,
+                    nurse_id=le["nurse_id"],
+                    change_hours=float(le["change_hours"]),
+                    entry_type=le["entry_type"],
+                    related_swap_id=req.id,
+                    remark=le.get("remark"),
+                )
+            )
+
+        # Increment cover nurse's recent_urgent_cover_cnt (for anti-burnout fairness)
+        cover_id = chosen.get("cover_nurse_id")
+        if cover_id:
+            cover_prof = db.get(NurseProfile, cover_id)
+            if cover_prof:
+                cover_prof.recent_urgent_cover_cnt += 1
+
+        req.status = "APPROVED"
+        req.selected_plan_idx = body.selected_plan_idx
+        req.reviewer_id = current_user.id
+        req.review_comment = body.review_comment
+        req.reviewed_at = utcnow()
+        req.version += 1
+
+        db.flush()
+        refresh_plan_snapshot_hash(db, plan)  # type: ignore[arg-type]
+
+        # Outbox notifications to Applicant & Cover Nurse (in same DB transaction)
+        makeup_hint = (
+            f"系统已为您智能调班至 {chosen['makeup_date']} {SHIFT_CN.get(chosen['makeup_shift'], '')} 补班"
+            if chosen.get("makeup_date")
+            else "已记入待补班账本(-8h)，后续由系统自动平账"
+        )
+        enqueue_notification(
+            db=db,
+            recipient_id=req.applicant_id,
+            event_type="SWAP_APPROVED",
+            title=f"请假已获护士长批准：{target_slot.shift_date} {SHIFT_CN.get(target_slot.shift_code, '')} 转为休息",
+            payload={
+                "swap_request_id": req.id,
+                "message": f"护士长已同意您的休息申请。{makeup_hint}。",
+                "makeup_date": chosen.get("makeup_date"),
+                "makeup_shift": chosen.get("makeup_shift"),
+            },
+        )
+        if cover_id:
+            comp_hint = (
+                f"系统已为您同步调休原 {chosen['makeup_date']} {SHIFT_CN.get(chosen['makeup_shift'], '')}，总工时不变"
+                if chosen.get("makeup_date")
+                else "已为您记入 +8h 应急顶班调休贡献，优先安排调休"
+            )
+            enqueue_notification(
+                db=db,
+                recipient_id=cover_id,
+                event_type="COVER_ASSIGNED",
+                title=f"应急顶班互助通知：{target_slot.shift_date} {SHIFT_CN.get(target_slot.shift_code, '')}",
+                payload={
+                    "swap_request_id": req.id,
+                    "shift_date": target_slot.shift_date.isoformat(),
+                    "shift_code": target_slot.shift_code,
+                    "message": f"请您支援 {target_slot.shift_date} {SHIFT_CN.get(target_slot.shift_code, '')}。{comp_hint}。请点击“确认已知晓”。",
+                },
+            )
+
+        # Refresh post-swap audit report
+        templates = load_shift_templates(db, current_user.dept_id)
+        updated_slots = load_plan_slots_dto(db, plan.id)  # type: ignore[union-attr]
+        unavails = load_unavailabilities(db, [n.nurse_id for n in nurses_dto], plan.start_date, plan.end_date)  # type: ignore[union-attr]
+        post_audit = audit_schedule(load_dept_nurses(db, current_user.dept_id), updated_slots, plan.start_date, plan.end_date, policy=policy, templates=templates, unavailabilities=unavails)  # type: ignore[union-attr]
+        save_audit_report(db, plan, post_audit, triggered_by=current_user.id)  # type: ignore[arg-type]
+
+        db.add(ScheduleAuditLog(dept_id=current_user.dept_id, actor_id=current_user.id, action="APPROVE_SWAP", target_type="swap_request", target_id=req.id, detail={"strategy": chosen["strategy_level"], "cover_nurse_id": cover_id}))
+        db.commit()
+
+        return {
+            "ok": True,
+            "swap_id": req.id,
+            "status": req.status,
+            "applied_plan": chosen,
+            "post_audit_score": post_audit.humanity_score,
+            "post_audit_valid": post_audit.is_valid,
+        }
+
+
+@router.post("/swap-requests/{swap_id}/reject")
+def reject_swap_request(
+    swap_id: int,
+    body: SwapRejectRequest,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    with dept_lock_manager.acquire(current_user.dept_id):
+        req = db.get(SwapRequest, swap_id)
+        if req is None or req.dept_id != current_user.dept_id:
+            raise HTTPException(status_code=404, detail="申请不存在")
+        if req.status not in ("PENDING", "CALCULATED", "NO_SOLUTION"):
+            raise HTTPException(status_code=409, detail="该申请已被处理")
+        req.status = "REJECTED"
+        req.reviewer_id = current_user.id
+        req.review_comment = body.review_comment
+        req.reviewed_at = utcnow()
+        req.version += 1
+        enqueue_notification(
+            db=db,
+            recipient_id=req.applicant_id,
+            event_type="SWAP_REJECTED",
+            title="您的临时调班申请未获批准",
+            payload={"swap_request_id": req.id, "reason": body.review_comment},
+        )
+        db.commit()
+        return {"ok": True, "status": req.status}
