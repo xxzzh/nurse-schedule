@@ -170,3 +170,24 @@ def test_emergency_swap_full_lifecycle_idempotency_and_concurrency(client: TestC
 
     ledger = client.get("/api/v1/my/ledger", headers=nurse_hdr).json()
     assert len(ledger["entries"]) >= 1
+
+
+def test_hospital_app_sso_exchange_and_governance(client: TestClient):
+    # Invalid ticket rejected
+    bad = client.post(
+        "/api/v1/auth/sso-exchange",
+        json={"employee_no": "HN001", "hospital_app_ticket": "INVALID-123"},
+    )
+    assert bad.status_code == 401
+
+    # Valid hospital App SSO ticket succeeds seamlessly for Director & Nurse
+    sso_dir = client.post(
+        "/api/v1/auth/sso-exchange",
+        json={"employee_no": "DIR001", "hospital_app_ticket": "HOSP-SSO-DEMO-2026"},
+    )
+    assert sso_dir.status_code == 200
+    dir_token = sso_dir.json()["access_token"]
+    gov = client.get("/api/v1/manage/governance", headers={"Authorization": f"Bearer {dir_token}"})
+    assert gov.status_code == 200
+    assert gov.json()["total_nurses"] == 18
+

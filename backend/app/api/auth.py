@@ -4,12 +4,25 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from pydantic import BaseModel, Field
+
 from app.core.security import create_access_token, get_current_user, verify_password
 from app.db.session import get_db
 from app.models.orm import Department, User
 from app.schemas.api import LoginRequest, LoginResponse, UserSafeInfo
 
 router = APIRouter(prefix="/api/v1/auth", tags=["认证与角色"])
+
+
+class HospitalSSOExchangeRequest(BaseModel):
+    """
+    Simulated Hospital Super-App SSO ticket payload.
+    In production, `hospital_app_ticket` is an OIDC/OAuth2 auth code or gateway-signed JWT
+    verified against the hospital's identity provider before issuing the module session token.
+    """
+    employee_no: str = Field(..., min_length=2, max_length=32)
+    hospital_app_ticket: str = Field(..., min_length=6, max_length=128)
+    source_app: str = Field("HOSPITAL_MOBILE_OFFICE_APP", max_length=64)
 
 
 def _to_safe_user(db: Session, user: User) -> UserSafeInfo:
@@ -32,6 +45,28 @@ def login(body: LoginRequest, db: Session = Depends(get_db)) -> LoginResponse:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="工号或密码错误",
+        )
+    token = create_access_token(user)
+    return LoginResponse(access_token=token, user=_to_safe_user(db, user))
+
+
+@router.post("/sso-exchange", response_model=LoginResponse)
+def hospital_sso_exchange(body: HospitalSSOExchangeRequest, db: Session = Depends(get_db)) -> LoginResponse:
+    """
+    Seamless SSO token exchange for Hospital Super-App WebView embedding.
+    Accepts trusted hospital ticket + employee_no and immediately issues a scoped module JWT
+    without asking the nurse or head nurse to log in a second time.
+    """
+    if not body.hospital_app_ticket.startswith("HOSP-SSO-"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="医院统一认证票据无效，请在医院掌上办公 App 内重新进入",
+        )
+    user = db.scalar(select(User).where(User.employee_no == body.employee_no.strip(), User.is_active == True))  # noqa: E712
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="排班模块尚未同步该医院工号档案",
         )
     token = create_access_token(user)
     return LoginResponse(access_token=token, user=_to_safe_user(db, user))

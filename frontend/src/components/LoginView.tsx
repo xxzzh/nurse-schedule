@@ -1,13 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ShieldCheck, Stethoscope, UserCheck } from 'lucide-react';
+import { ShieldCheck, Smartphone, Stethoscope, UserCheck } from 'lucide-react';
 import { apiFetch, setToken } from '../api';
 import { DemoAccount, UserSafeInfo } from '../types';
 
 interface Props {
   onLoginSuccess: (user: UserSafeInfo, token: string) => void;
+  onEnterHospitalApp: () => void;
 }
 
-export const LoginView: React.FC<Props> = ({ onLoginSuccess }) => {
+export const LoginView: React.FC<Props> = ({ onLoginSuccess, onEnterHospitalApp }) => {
   const [employeeNo, setEmployeeNo] = useState('HN001');
   const [password, setPassword] = useState('admin123');
   const [loading, setLoading] = useState(false);
@@ -81,9 +82,27 @@ export const LoginView: React.FC<Props> = ({ onLoginSuccess }) => {
             )}
             <button className="btn btn-primary" type="submit" disabled={loading} style={{ width: '100%', justifyContent: 'center', padding: '11px 16px' }}>
               <UserCheck size={16} />
-              {loading ? '正在验证身份...' : '登录工作台'}
+              {loading ? '正在验证身份...' : '登录 PC 端全科工作台'}
             </button>
           </form>
+
+          <button
+            type="button"
+            className="btn"
+            onClick={onEnterHospitalApp}
+            style={{
+              width: '100%',
+              justifyContent: 'center',
+              padding: '11px 16px',
+              marginTop: 10,
+              background: '#f0fdfa',
+              borderColor: '#0f766e',
+              color: '#0f766e',
+            }}
+          >
+            <Smartphone size={16} />
+            预览「融入医院掌上办公 App」移动端日历效果（免密 SSO 仿真）
+          </button>
 
           <div style={{ marginTop: 18, padding: '12px 14px', borderRadius: 8, background: '#f8fafc', fontSize: 12, color: '#475569', display: 'flex', gap: 8 }}>
             <ShieldCheck size={16} style={{ flexShrink: 0, color: '#0f766e', marginTop: 2 }} />
