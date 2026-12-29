@@ -26,6 +26,7 @@ import {
   GovernanceOverview,
   ManageSwapRequestItem,
   MutualSwapDryRunResult,
+  MutualSwapRecommendation,
   NurseProfileManageItem,
   PlanDetailResponse,
   PlanSlotManage,
@@ -77,11 +78,14 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const [dispatchLogs, setDispatchLogs] = useState<DispatchLogItem[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Mutual agreement swap modal state (2 or more nurses)
+  // Mutual agreement swap modal state (2 or more nurses + smart non-degrading recommendations)
   const [showMutualModal, setShowMutualModal] = useState(false);
   const [mutualSlotIds, setMutualSlotIds] = useState<number[]>([]);
+  const [mutualSwapPairs, setMutualSwapPairs] = useState<number[][] | null>(null);
   const [mutualRemark, setMutualRemark] = useState('护士私下协商一致协议换班');
   const [mutualPreview, setMutualPreview] = useState<MutualSwapDryRunResult | null>(null);
+  const [mutualRecs, setMutualRecs] = useState<MutualSwapRecommendation[]>([]);
+  const [recsLoading, setRecsLoading] = useState(false);
 
   // Selected candidate plan index per swap request
   const [selectedPlanIdxMap, setSelectedPlanIdxMap] = useState<Record<number, number>>({});
@@ -307,8 +311,26 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
     }
   };
 
-  const handleRunMutualDryRun = async () => {
-    if (!selectedPlanId || mutualSlotIds.length < 2) {
+  const loadMutualRecs = async (sourceSlotId: number) => {
+    if (!selectedPlanId) return;
+    setRecsLoading(true);
+    try {
+      const res = await apiFetch<{ recommendations: MutualSwapRecommendation[] }>(
+        `/api/v1/manage/plans/${selectedPlanId}/mutual-swap/recommend`,
+        { method: 'POST', body: JSON.stringify({ source_slot_id: sourceSlotId, max_results: 6 }) },
+      );
+      setMutualRecs(res.recommendations);
+    } catch {
+      setMutualRecs([]);
+    } finally {
+      setRecsLoading(false);
+    }
+  };
+
+  const handleRunMutualDryRun = async (overrideSlotIds?: number[], overridePairs?: number[][] | null) => {
+    const ids = overrideSlotIds ?? mutualSlotIds;
+    const pairs = overridePairs !== undefined ? overridePairs : mutualSwapPairs;
+    if (!selectedPlanId || (!pairs && ids.length < 2)) {
       onToast('请至少选择 2 位不同护士的班次槽位进行协议互换/轮换');
       return;
     }
@@ -316,7 +338,12 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
     try {
       const res = await apiFetch<MutualSwapDryRunResult>(`/api/v1/manage/plans/${selectedPlanId}/mutual-swap`, {
         method: 'POST',
-        body: JSON.stringify({ slot_ids: mutualSlotIds, remark: mutualRemark, dry_run: true }),
+        body: JSON.stringify({
+          slot_ids: pairs ? [] : ids,
+          swap_pairs: pairs,
+          remark: mutualRemark,
+          dry_run: true,
+        }),
       });
       setMutualPreview(res);
     } catch (err) {
@@ -327,16 +354,23 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   };
 
   const handleCommitMutualSwap = async () => {
-    if (!selectedPlanId || mutualSlotIds.length < 2) return;
+    if (!selectedPlanId || (!mutualSwapPairs && mutualSlotIds.length < 2)) return;
     setLoading(true);
     try {
       const res = await apiFetch<MutualSwapDryRunResult>(`/api/v1/manage/plans/${selectedPlanId}/mutual-swap`, {
         method: 'POST',
-        body: JSON.stringify({ slot_ids: mutualSlotIds, remark: mutualRemark, dry_run: false }),
+        body: JSON.stringify({
+          slot_ids: mutualSwapPairs ? [] : mutualSlotIds,
+          swap_pairs: mutualSwapPairs,
+          remark: mutualRemark,
+          dry_run: false,
+        }),
       });
       onToast(`协议换班已原子生效并自动锁定！其余同事纹丝不动，换班后人性化得分 ${res.after_score} (${res.after_grade}级)`);
       setShowMutualModal(false);
       setMutualSlotIds([]);
+      setMutualSwapPairs(null);
+      setMutualRecs([]);
       setMutualPreview(null);
       await loadCore();
       await loadPlanDetail(selectedPlanId);
@@ -469,6 +503,8 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                     style={{ borderColor: '#0f766e', color: '#0f766e', background: '#f0fdfa' }}
                     onClick={() => {
                       setMutualSlotIds([]);
+                      setMutualSwapPairs(null);
+                      setMutualRecs([]);
                       setMutualPreview(null);
                       setShowMutualModal(true);
                     }}
@@ -1034,7 +1070,7 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
             </p>
 
             <div className="form-group">
-              <label>第一步：添加参与协议换班的班次（已选 {mutualSlotIds.length} 个）</label>
+              <label>第一步：先选出想换掉的班次（选第 1 个后自动推荐不降分对调方案，也可手动继续选 2~5 人轮换）</label>
               <div style={{ display: 'flex', gap: 8 }}>
                 <select
                   defaultValue=""
@@ -1042,8 +1078,13 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                     const sid = Number(e.target.value);
                     if (!sid) return;
                     if (!mutualSlotIds.includes(sid)) {
-                      setMutualSlotIds((prev) => [...prev, sid]);
+                      const nextIds = [...mutualSlotIds, sid];
+                      setMutualSlotIds(nextIds);
+                      setMutualSwapPairs(null);
                       setMutualPreview(null);
+                      if (nextIds.length === 1) {
+                        loadMutualRecs(sid);
+                      }
                     }
                     e.target.value = '';
                   }}
@@ -1057,13 +1098,69 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                       </option>
                     ))}
                 </select>
-                {mutualSlotIds.length > 0 && (
-                  <button type="button" className="btn btn-sm" onClick={() => { setMutualSlotIds([]); setMutualPreview(null); }}>
+                {(mutualSlotIds.length > 0 || mutualSwapPairs) && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setMutualSlotIds([]);
+                      setMutualSwapPairs(null);
+                      setMutualRecs([]);
+                      setMutualPreview(null);
+                    }}
+                  >
                     清空
                   </button>
                 )}
               </div>
             </div>
+
+            {/* Smart Non-Degrading Recommendations (2-day Block Swap & Single-day Best Swap) */}
+            {mutualSlotIds.length >= 1 && (
+              <div style={{ marginBottom: 12, background: '#f0fdfa', border: '1px solid #99f6e4', borderRadius: 10, padding: 10 }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#0f766e', marginBottom: 6 }}>
+                  ✨ 不降分智能推荐对调（优先推荐「整块2连班对调」完美保上2休2 · 其余16人0变动）：
+                </div>
+                {recsLoading ? (
+                  <div style={{ fontSize: 12, color: '#64748b' }}>正在测算零冲突且不降分的最佳对调组合...</div>
+                ) : mutualRecs.length === 0 ? (
+                  <div style={{ fontSize: 12, color: '#64748b' }}>暂无自动推荐，请手动继续选择对调班次并点击沙盒预检。</div>
+                ) : (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 8 }}>
+                    {mutualRecs.map((rec, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        className="btn"
+                        style={{ flexDirection: 'column', alignItems: 'flex-start', textAlign: 'left', padding: 9, background: '#fff' }}
+                        onClick={() => {
+                          if (rec.swap_pairs) {
+                            setMutualSwapPairs(rec.swap_pairs);
+                            setMutualSlotIds([]);
+                            handleRunMutualDryRun([], rec.swap_pairs);
+                          } else {
+                            setMutualSwapPairs(null);
+                            setMutualSlotIds(rec.slot_ids);
+                            handleRunMutualDryRun(rec.slot_ids, null);
+                          }
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
+                          <span className={`tag ${rec.swap_type === 'BLOCK_2DAY' ? 'tag-ok' : 'tag-float'}`} style={{ margin: 0 }}>
+                            {rec.badge}
+                          </span>
+                          <span style={{ fontSize: 11, fontWeight: 800, color: '#15803d' }}>
+                            {rec.after_score}分 ({rec.after_grade})
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, fontWeight: 700, marginTop: 4 }}>{rec.title}</div>
+                        <div style={{ fontSize: 11, color: '#64748b', fontWeight: 400 }}>{rec.detail}</div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {mutualSlotIds.length > 0 && (
               <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: 10, marginBottom: 12 }}>
@@ -1111,7 +1208,7 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
               <button type="button" className="btn" onClick={() => setShowMutualModal(false)}>取消</button>
-              <button type="button" className="btn" onClick={handleRunMutualDryRun} disabled={loading || mutualSlotIds.length < 2}>
+              <button type="button" className="btn" onClick={() => handleRunMutualDryRun()} disabled={loading || (!mutualSwapPairs && mutualSlotIds.length < 2)}>
                 沙盒预检冲突
               </button>
               <button

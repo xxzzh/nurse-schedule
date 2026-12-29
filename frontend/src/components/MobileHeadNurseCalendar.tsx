@@ -22,6 +22,7 @@ import {
   GovernanceOverview,
   ManageSwapRequestItem,
   MutualSwapDryRunResult,
+  MutualSwapRecommendation,
   NurseProfileManageItem,
   PlanDetailResponse,
   PlanSlotManage,
@@ -82,6 +83,8 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
   // Slide-up drawers inside the phone frame
   const [drawer, setDrawer] = useState<'none' | 'audit' | 'nurses' | 'generate' | 'governance' | 'mutual'>('none');
   const [mutualIds, setMutualIds] = useState<number[]>([]);
+  const [mutualPairs, setMutualPairs] = useState<number[][] | null>(null);
+  const [mutualRecs, setMutualRecs] = useState<MutualSwapRecommendation[]>([]);
   const [mutualPreview, setMutualPreview] = useState<MutualSwapDryRunResult | null>(null);
   const [editNurse, setEditNurse] = useState<NurseProfileManageItem | null>(null);
   const [editSlot, setEditSlot] = useState<PlanSlotManage | null>(null);
@@ -455,7 +458,7 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
       <div className="m-dock">
         {!isDirector && (
           <>
-            <button className="m-dock-btn" onClick={() => { setMutualIds([]); setMutualPreview(null); setDrawer('mutual'); }}>
+            <button className="m-dock-btn" onClick={() => { setMutualIds([]); setMutualPairs(null); setMutualRecs([]); setMutualPreview(null); setDrawer('mutual'); }}>
               <ArrowLeftRight size={15} />
               <span>协议换班</span>
             </button>
@@ -493,11 +496,24 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
             <div className="form-group">
               <select
                 defaultValue=""
-                onChange={(e) => {
+                onChange={async (e) => {
                   const sid = Number(e.target.value);
                   if (sid && !mutualIds.includes(sid)) {
-                    setMutualIds((prev) => [...prev, sid]);
+                    const nextIds = [...mutualIds, sid];
+                    setMutualIds(nextIds);
+                    setMutualPairs(null);
                     setMutualPreview(null);
+                    if (nextIds.length === 1) {
+                      try {
+                        const r = await apiFetch<{ recommendations: MutualSwapRecommendation[] }>(
+                          `/api/v1/manage/plans/${planDetail.plan.id}/mutual-swap/recommend`,
+                          { method: 'POST', body: JSON.stringify({ source_slot_id: sid, max_results: 4 }) },
+                        );
+                        setMutualRecs(r.recommendations);
+                      } catch {
+                        setMutualRecs([]);
+                      }
+                    }
                   }
                   e.target.value = '';
                 }}
@@ -508,6 +524,40 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
                 ))}
               </select>
             </div>
+            {mutualRecs.length > 0 && (
+              <div style={{ marginBottom: 8, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div style={{ fontSize: 11, fontWeight: 700, color: '#0f766e' }}>✨ 智能推荐不降分对调（点击一键选定）：</div>
+                {mutualRecs.slice(0, 3).map((rec, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ flexDirection: 'column', alignItems: 'flex-start', textAlign: 'left', padding: 7 }}
+                    onClick={async () => {
+                      const usePairs = rec.swap_pairs;
+                      const useIds = usePairs ? [] : rec.slot_ids;
+                      setMutualPairs(usePairs);
+                      setMutualIds(useIds);
+                      try {
+                        const res = await apiFetch<MutualSwapDryRunResult>(`/api/v1/manage/plans/${planDetail.plan.id}/mutual-swap`, {
+                          method: 'POST',
+                          body: JSON.stringify({ slot_ids: useIds, swap_pairs: usePairs, dry_run: true }),
+                        });
+                        setMutualPreview(res);
+                      } catch (err) {
+                        onToast(err instanceof Error ? err.message : '预检失败');
+                      }
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%' }}>
+                      <span className={`tag ${rec.swap_type === 'BLOCK_2DAY' ? 'tag-ok' : 'tag-float'}`} style={{ margin: 0, fontSize: 10 }}>{rec.badge}</span>
+                      <strong style={{ color: '#15803d', fontSize: 11 }}>{rec.after_score}分({rec.after_grade})</strong>
+                    </div>
+                    <div style={{ fontSize: 11, marginTop: 2 }}>{rec.title}</div>
+                  </button>
+                ))}
+              </div>
+            )}
             {mutualIds.length > 0 && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
                 {mutualIds.map((sid, idx) => {
@@ -519,7 +569,7 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
             {mutualPreview && (
               <div style={{ fontSize: 11, padding: 8, borderRadius: 8, marginBottom: 10, background: mutualPreview.can_execute ? '#f0fdf4' : '#fef2f2', color: mutualPreview.can_execute ? '#15803d' : '#b91c1c' }}>
                 {mutualPreview.can_execute
-                  ? `✅ 预检通过！人性化得分 ${mutualPreview.before_score} → ${mutualPreview.after_score}`
+                  ? `✅ 预检通过！人性化得分 ${mutualPreview.before_score} → ${mutualPreview.after_score} (${mutualPreview.after_grade}级)`
                   : `❌ 冲突拦截：${mutualPreview.hard_errors?.join('；')}`}
               </div>
             )}
@@ -528,12 +578,12 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
                 type="button"
                 className="btn btn-sm"
                 style={{ flex: 1, justifyContent: 'center' }}
-                disabled={mutualIds.length < 2}
+                disabled={!mutualPairs && mutualIds.length < 2}
                 onClick={async () => {
                   try {
                     const res = await apiFetch<MutualSwapDryRunResult>(`/api/v1/manage/plans/${planDetail.plan.id}/mutual-swap`, {
                       method: 'POST',
-                      body: JSON.stringify({ slot_ids: mutualIds, dry_run: true }),
+                      body: JSON.stringify({ slot_ids: mutualPairs ? [] : mutualIds, swap_pairs: mutualPairs, dry_run: true }),
                     });
                     setMutualPreview(res);
                   } catch (err) {
@@ -552,7 +602,7 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
                   try {
                     await apiFetch(`/api/v1/manage/plans/${planDetail.plan.id}/mutual-swap`, {
                       method: 'POST',
-                      body: JSON.stringify({ slot_ids: mutualIds, dry_run: false }),
+                      body: JSON.stringify({ slot_ids: mutualPairs ? [] : mutualIds, swap_pairs: mutualPairs, dry_run: false }),
                     });
                     onToast('协议换班已原子生效并自动锁定，已通知参与护士！');
                     setDrawer('none');

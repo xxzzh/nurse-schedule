@@ -239,6 +239,20 @@ export interface MutualSwapDryRunResult {
   }[];
 }
 
+export interface MutualSwapRecommendation {
+  swap_type: 'BLOCK_2DAY' | 'SINGLE_DAY';
+  badge: string;
+  title: string;
+  detail: string;
+  slot_ids: number[];
+  swap_pairs: number[][] | null;
+  before_score: number;
+  after_score: number;
+  after_grade: string;
+  score_delta: number;
+  same_shift: boolean;
+}
+
 export interface DispatchLogItem {
   id: number;
   recipient_name: string;

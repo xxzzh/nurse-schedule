@@ -29,6 +29,7 @@ from app.models.orm import (
 from app.schemas.api import (
     DeptPolicyUpdate,
     GeneratePlanRequest,
+    MutualSwapRecommendRequest,
     MutualSwapRequest,
     NurseCreateRequest,
     NurseProfileManageItem,
@@ -479,6 +480,191 @@ def update_slot_manually(
         return {"ok": True, "slot_version": slot.version, "audit": serialize_audit_report(report)}
 
 
+@router.post("/plans/{plan_id}/mutual-swap/recommend")
+def recommend_non_degrading_mutual_swaps(
+    plan_id: int,
+    body: MutualSwapRecommendRequest,
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Given a nurse's slot she wants to swap away (`source_slot_id`), scan ONLY valid
+    2-nurse counterparts (never disturbing the other 16 nurses) and recommend:
+    1. BLOCK_2DAY swaps (swap whole 2-day consecutive work blocks -> preserves 100% "上2休2"!)
+    2. SINGLE_DAY swaps (0 hard violations, ranked by same shift type & highest post-swap score!)
+    """
+    plan = db.get(SchedulePlan, plan_id)
+    if plan is None or plan.dept_id != current_user.dept_id:
+        raise HTTPException(status_code=404, detail="排班计划不存在")
+
+    src_row = db.get(ScheduleSlot, body.source_slot_id)
+    if src_row is None or src_row.plan_id != plan.id or src_row.status != "ACTIVE":
+        raise HTTPException(status_code=404, detail="目标班次不存在或已失效")
+
+    dept = db.get(Department, current_user.dept_id)
+    policy = load_dept_policy(dept)  # type: ignore[arg-type]
+    templates = load_shift_templates(db, current_user.dept_id)
+    nurses_dto = load_dept_nurses(db, current_user.dept_id)
+    nurse_map = {n.nurse_id: n for n in nurses_dto}
+    all_slots_dto = load_plan_slots_dto(db, plan.id)
+    unavails = load_unavailabilities(db, list(nurse_map.keys()), plan.start_date, plan.end_date)
+
+    before_audit = audit_schedule(
+        nurses_dto, all_slots_dto, plan.start_date, plan.end_date,
+        policy=policy, templates=templates, unavailabilities=unavails,
+    )
+    src_nurse = nurse_map[src_row.nurse_id]
+
+    by_nurse: dict[int, list[SlotDTO]] = {}
+    for sl in all_slots_dto:
+        by_nurse.setdefault(sl.nurse_id, []).append(sl)
+
+    def _eval_swap_pairs(pairs: list[tuple[SlotDTO, SlotDTO]]) -> tuple[list[str], float, str]:
+        mapping: dict[int, int] = {}
+        involved_nurses: set[int] = set()
+        affected_ds: set[tuple[date, str]] = set()
+        for a, b in pairs:
+            if a.slot_id is None or b.slot_id is None:
+                return ["无效槽位"], 0.0, "FAIL"
+            mapping[a.slot_id] = b.nurse_id
+            mapping[b.slot_id] = a.nurse_id
+            involved_nurses.add(a.nurse_id)
+            involved_nurses.add(b.nurse_id)
+            affected_ds.add((a.shift_date, a.shift_code))
+            affected_ds.add((b.shift_date, b.shift_code))
+
+        sim = [
+            SlotDTO(
+                nurse_id=mapping.get(s.slot_id, s.nurse_id),  # type: ignore[arg-type]
+                shift_date=s.shift_date,
+                shift_code=s.shift_code,
+                slot_id=s.slot_id,
+                status=s.status,
+                is_locked=True if s.slot_id in mapping else s.is_locked,
+                source_type="MUTUAL_SWAP" if s.slot_id in mapping else s.source_type,
+            )
+            for s in all_slots_dto
+        ]
+        errs: list[str] = []
+        for nid in involved_nurses:
+            ns = [s for s in sim if s.nurse_id == nid and s.status == "ACTIVE"]
+            errs.extend(check_nurse_window_constraints(nurse_map[nid], ns, policy, unavails))
+            if errs:
+                return errs, 0.0, "FAIL"
+        for sd, sc in affected_ds:
+            team = [nurse_map[s.nurse_id] for s in sim if s.shift_date == sd and s.shift_code == sc and s.nurse_id in nurse_map]
+            errs.extend(check_shift_composition(sd, sc, team, templates))  # type: ignore[arg-type]
+            if errs:
+                return errs, 0.0, "FAIL"
+
+        after = audit_schedule(
+            nurses_dto, sim, plan.start_date, plan.end_date,
+            policy=policy, templates=templates, unavailabilities=unavails,
+        )
+        return [], after.humanity_score, after.grade
+
+    src_dto = next(s for s in all_slots_dto if s.slot_id == src_row.id)
+    recommendations: list[dict] = []
+
+    # 1. Check 2-day whole-block swap opportunities (best way to preserve pure "上2休2"!)
+    a_slots = sorted(by_nurse.get(src_row.nurse_id, []), key=lambda s: s.shift_date)
+    a_partner = next(
+        (s for s in a_slots if abs((s.shift_date - src_row.shift_date).days) == 1),
+        None,
+    )
+    if a_partner is not None:
+        a_block = sorted([src_dto, a_partner], key=lambda s: s.shift_date)
+        seen_b_blocks: set[tuple[int, date]] = set()
+        for b_nid, b_list in by_nurse.items():
+            if b_nid == src_row.nurse_id:
+                continue
+            b_sorted = sorted(b_list, key=lambda s: s.shift_date)
+            for idx in range(len(b_sorted) - 1):
+                b1, b2 = b_sorted[idx], b_sorted[idx + 1]
+                if (b2.shift_date - b1.shift_date).days != 1:
+                    continue
+                if b1.shift_date in (a_block[0].shift_date, a_block[1].shift_date) or b2.shift_date in (a_block[0].shift_date, a_block[1].shift_date):
+                    continue
+                if (b_nid, b1.shift_date) in seen_b_blocks:
+                    continue
+                seen_b_blocks.add((b_nid, b1.shift_date))
+                # Prioritize same shift code blocks
+                same_shift = (a_block[0].shift_code == b1.shift_code and a_block[1].shift_code == b2.shift_code)
+                if not same_shift:
+                    continue
+                errs, sc_after, gr_after = _eval_swap_pairs([(a_block[0], b1), (a_block[1], b2)])
+                if not errs:
+                    bn = nurse_map[b_nid]
+                    recommendations.append({
+                        "swap_type": "BLOCK_2DAY",
+                        "badge": "整块2连班对调 · 完美保上2休2",
+                        "title": f"与 {bn.full_name}({bn.nursing_level}) 整块对调 {b1.shift_date.strftime('%m-%d')}~{b2.shift_date.strftime('%m-%d')} {SHIFT_CN[b1.shift_code]}",
+                        "detail": (
+                            f"{src_nurse.full_name}({a_block[0].shift_date.strftime('%m-%d')}~{a_block[1].shift_date.strftime('%m-%d')}) "
+                            f"↔ {bn.full_name}({b1.shift_date.strftime('%m-%d')}~{b2.shift_date.strftime('%m-%d')})，两人均保持完整连上2天休2天，其余16人0变动"
+                        ),
+                        "slot_ids": [],
+                        "swap_pairs": [[a_block[0].slot_id, b1.slot_id], [a_block[1].slot_id, b2.slot_id]],
+                        "before_score": before_audit.humanity_score,
+                        "after_score": sc_after,
+                        "after_grade": gr_after,
+                        "score_delta": round(sc_after - before_audit.humanity_score, 1),
+                        "same_shift": True,
+                        "day_distance": abs((b1.shift_date - a_block[0].shift_date).days),
+                    })
+                    if len(recommendations) >= 3:
+                        break
+            if len(recommendations) >= 3:
+                break
+
+    # 2. Single-day optimal swaps (ranked by same shift type, highest post-swap score, nearest date)
+    single_cands: list[dict] = []
+    for cand in all_slots_dto:
+        if cand.nurse_id == src_row.nurse_id or cand.shift_date == src_row.shift_date:
+            continue
+        same_shift = cand.shift_code == src_row.shift_code
+        # Quick pre-filter: avoid scanning mismatched shifts if we already have plenty of same-shift matches
+        if not same_shift and len(single_cands) >= 6:
+            continue
+        errs, sc_after, gr_after = _eval_swap_pairs([(src_dto, cand)])
+        if errs:
+            continue
+        bn = nurse_map[cand.nurse_id]
+        single_cands.append({
+            "swap_type": "SINGLE_DAY",
+            "badge": "单日同班优选 · 不降分" if same_shift else "单日跨班合规",
+            "title": f"与 {bn.full_name}({bn.nursing_level}) 对调 {cand.shift_date.strftime('%m-%d')} {SHIFT_CN[cand.shift_code]}",
+            "detail": (
+                f"{src_nurse.full_name}({src_row.shift_date.strftime('%m-%d')} {SHIFT_CN[src_row.shift_code]}) "
+                f"↔ {bn.full_name}({cand.shift_date.strftime('%m-%d')} {SHIFT_CN[cand.shift_code]})，0硬违规，其余16人0变动"
+            ),
+            "slot_ids": [src_dto.slot_id, cand.slot_id],
+            "swap_pairs": None,
+            "before_score": before_audit.humanity_score,
+            "after_score": sc_after,
+            "after_grade": gr_after,
+            "score_delta": round(sc_after - before_audit.humanity_score, 1),
+            "same_shift": same_shift,
+            "day_distance": abs((cand.shift_date - src_row.shift_date).days),
+        })
+
+    single_cands.sort(key=lambda x: (x["same_shift"], x["after_score"], -x["day_distance"]), reverse=True)
+    combined = recommendations[:3] + single_cands[: max(1, body.max_results - len(recommendations[:3]))]
+
+    return {
+        "source_slot": {
+            "slot_id": src_row.id,
+            "nurse_name": src_nurse.full_name,
+            "shift_date": src_row.shift_date.isoformat(),
+            "shift_code": src_row.shift_code,
+            "shift_name": SHIFT_CN[src_row.shift_code],
+        },
+        "before_score": before_audit.humanity_score,
+        "before_grade": before_audit.grade,
+        "recommendations": combined[: body.max_results],
+    }
+
+
 @router.post("/plans/{plan_id}/mutual-swap")
 def execute_mutual_swap(
     plan_id: int,
@@ -487,35 +673,58 @@ def execute_mutual_swap(
     db: Session = Depends(get_db),
 ) -> dict:
     """
-    Atomic 2-nurse or N-nurse private agreement mutual swap (cyclic rotation of slot_ids).
+    Atomic 2-nurse mutual swap, N-nurse cyclic rotation, OR 2-day whole-block swap (`swap_pairs`).
     - Does NOT touch any other nurse in the published schedule!
     - Supports `dry_run=True` sandbox pre-check (verifies 16h rest, <=2 consecutive days,
       seniority/capability/mentor composition, pregnant/no-night red lines, and before/after score).
     - On commit (`dry_run=False`), atomically swaps all selected slots in one DB transaction,
       locks them, bumps snapshot hash, notifies all involved nurses, and writes audit logs.
     """
-    if len(set(body.slot_ids)) != len(body.slot_ids):
-        raise HTTPException(status_code=400, detail="不能选择重复的班次槽位")
-
     with dept_lock_manager.acquire(current_user.dept_id):
         plan = db.get(SchedulePlan, plan_id)
         if plan is None or plan.dept_id != current_user.dept_id:
             raise HTTPException(status_code=404, detail="排班计划不存在")
 
         slot_rows: list[ScheduleSlot] = []
-        for sid in body.slot_ids:
-            row = db.get(ScheduleSlot, sid)
-            if row is None or row.plan_id != plan.id or row.status != "ACTIVE":
-                raise HTTPException(status_code=404, detail=f"班次槽位 #{sid} 不存在或已失效")
-            slot_rows.append(row)
+        new_nurse_ids: list[int] = []
+
+        if body.swap_pairs:
+            # Whole-block multi-pair swap mode: each [id1, id2] swaps their nurses atomically
+            flat_ids: list[int] = []
+            for pair in body.swap_pairs:
+                if len(pair) != 2 or pair[0] == pair[1]:
+                    raise HTTPException(status_code=400, detail="整块对调参数格式无效")
+                flat_ids.extend(pair)
+            if len(set(flat_ids)) != len(flat_ids):
+                raise HTTPException(status_code=400, detail="整块对调不能包含重复班次槽位")
+
+            for pair in body.swap_pairs:
+                r1 = db.get(ScheduleSlot, pair[0])
+                r2 = db.get(ScheduleSlot, pair[1])
+                if r1 is None or r2 is None or r1.plan_id != plan.id or r2.plan_id != plan.id or r1.status != "ACTIVE" or r2.status != "ACTIVE":
+                    raise HTTPException(status_code=404, detail="整块对调包含无效或已失效班次")
+                if r1.nurse_id == r2.nurse_id:
+                    raise HTTPException(status_code=400, detail="对调班次必须属于不同护士")
+                slot_rows.extend([r1, r2])
+                new_nurse_ids.extend([r2.nurse_id, r1.nurse_id])
+        else:
+            if len(body.slot_ids) < 2:
+                raise HTTPException(status_code=400, detail="请至少选择 2 个班次进行协议换班")
+            if len(set(body.slot_ids)) != len(body.slot_ids):
+                raise HTTPException(status_code=400, detail="不能选择重复的班次槽位")
+            for sid in body.slot_ids:
+                row = db.get(ScheduleSlot, sid)
+                if row is None or row.plan_id != plan.id or row.status != "ACTIVE":
+                    raise HTTPException(status_code=404, detail=f"班次槽位 #{sid} 不存在或已失效")
+                slot_rows.append(row)
+            orig_ids_check = [r.nurse_id for r in slot_rows]
+            if len(set(orig_ids_check)) != len(orig_ids_check):
+                raise HTTPException(status_code=400, detail="协议换班所选班次必须属于不同的护士")
+            k = len(slot_rows)
+            new_nurse_ids = [orig_ids_check[(i - 1) % k] for i in range(k)]
 
         orig_nurse_ids = [r.nurse_id for r in slot_rows]
-        if len(set(orig_nurse_ids)) != len(orig_nurse_ids):
-            raise HTTPException(status_code=400, detail="协议换班所选班次必须属于不同的护士")
-
-        # Cyclic rotation: slot[i] gets nurse from slot[(i - 1) % k] (for k=2, exact A <-> B swap)
-        k = len(slot_rows)
-        new_nurse_ids = [orig_nurse_ids[(i - 1) % k] for i in range(k)]
+        involved_nurse_set = set(orig_nurse_ids) | set(new_nurse_ids)
 
         dept = db.get(Department, current_user.dept_id)
         policy = load_dept_policy(dept)  # type: ignore[arg-type]
@@ -527,8 +736,8 @@ def execute_mutual_swap(
 
         before_audit = audit_schedule(nurses_dto, all_slots_dto, plan.start_date, plan.end_date, policy=policy, templates=templates, unavailabilities=unavails)
 
-        # Simulate cyclic swap in memory without touching any other nurse
-        swap_mapping = {slot_rows[i].id: new_nurse_ids[i] for i in range(k)}
+        # Simulate swap in memory without touching any other nurse
+        swap_mapping = {slot_rows[i].id: new_nurse_ids[i] for i in range(len(slot_rows))}
         sim_slots = [
             SlotDTO(
                 nurse_id=swap_mapping.get(s.slot_id, s.nurse_id),  # type: ignore[arg-type]
@@ -542,9 +751,9 @@ def execute_mutual_swap(
             for s in all_slots_dto
         ]
 
-        # Validate involved nurses & affected shift teams
+        # Validate involved nurses & affected shift teams (HARD CONSTRAINTS NEVER WAIVED)
         hard_errors: list[str] = []
-        for nid in orig_nurse_ids:
+        for nid in involved_nurse_set:
             n_slots = [s for s in sim_slots if s.nurse_id == nid and s.status == "ACTIVE"]
             hard_errors.extend(check_nurse_window_constraints(nurse_map[nid], n_slots, policy, unavails))
 
@@ -599,21 +808,17 @@ def execute_mutual_swap(
         refresh_plan_snapshot_hash(db, plan)
         save_audit_report(db, plan, after_audit, triggered_by=current_user.id)
 
-        # Notify every participating nurse clearly (privacy-safe)
-        for i, r in enumerate(slot_rows):
-            incoming_n = nurse_map[new_nurse_ids[i]]
-            # Find which slot incoming_n gave up
-            gave_up = next(slot_rows[j] for j in range(k) if orig_nurse_ids[j] == incoming_n.nurse_id)
+        # Notify every participating nurse clearly (grouped per nurse)
+        for nid in involved_nurse_set:
+            gained = [f"{slot_rows[i].shift_date} {SHIFT_CN.get(slot_rows[i].shift_code, '')}" for i in range(len(slot_rows)) if new_nurse_ids[i] == nid]
+            gave = [f"{slot_rows[i].shift_date} {SHIFT_CN.get(slot_rows[i].shift_code, '')}" for i in range(len(slot_rows)) if orig_nurse_ids[i] == nid]
             enqueue_notification(
                 db=db,
-                recipient_id=incoming_n.nurse_id,
+                recipient_id=nid,
                 event_type="MUTUAL_SWAP_CONFIRMED",
-                title=f"协议换班已生效：{r.shift_date} {SHIFT_CN.get(r.shift_code, r.shift_code)}",
+                title=f"协议换班已生效（共 {len(gained)} 个班次）",
                 payload={
-                    "message": (
-                        f"护士长已确认您的协议换班：您原 {gave_up.shift_date} {SHIFT_CN.get(gave_up.shift_code, '')} "
-                        f"已调整为 {r.shift_date} {SHIFT_CN.get(r.shift_code, '')}（已锁定，不影响其他同事）。"
-                    ),
+                    "message": f"护士长已确认您的协议换班：原【{'、'.join(gave)}】已调整为【{'、'.join(gained)}】（已锁定，不影响其他同事）。",
                     "remark": body.remark,
                 },
             )

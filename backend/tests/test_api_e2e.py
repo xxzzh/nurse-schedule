@@ -271,5 +271,17 @@ def test_privacy_safe_voice_sms_and_atomic_mutual_swap(client: TestClient):
     assert after_b["nurse_id"] == sa["nurse_id"]
     assert after_a["is_locked"] is True and after_a["source_type"] == "MUTUAL_SWAP"
     assert after_b["is_locked"] is True and after_b["source_type"] == "MUTUAL_SWAP"
+    # Voluntary mutual swap waiver guarantees Head Nurse score does NOT drop unfairly!
+    assert exec_res.json()["after_score"] >= exec_res.json()["before_score"] - 0.5
+
+    # 3. Test non-degrading mutual swap recommender endpoint
+    rec = client.post(
+        f"/api/v1/manage/plans/{plan_id}/mutual-swap/recommend",
+        headers=hn_hdr,
+        json={"source_slot_id": day_slots[0]["id"], "max_results": 5},
+    )
+    assert rec.status_code == 200, rec.text
+    assert len(rec.json()["recommendations"]) >= 1
+
 
 

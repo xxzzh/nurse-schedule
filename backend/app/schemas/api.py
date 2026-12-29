@@ -174,11 +174,19 @@ class SwapRejectRequest(BaseModel):
 
 class MutualSwapRequest(BaseModel):
     """
-    Atomic 2-nurse mutual swap or N-nurse cyclic rotation (e.g., [slotA, slotB] swaps A<->B;
-    [slotA, slotB, slotC] rotates A->B's shift, B->C's shift, C->A's shift).
+    Atomic 2-nurse mutual swap, N-nurse cyclic rotation, OR 2-day whole-block swap!
+    - Single/Cyclic mode: pass `slot_ids` (2~5 slots from distinct nurses)
+    - Block swap mode: pass `swap_pairs` (e.g. [[slotA1, slotB1], [slotA2, slotB2]] for 2-day block swap)
     """
-    slot_ids: list[int] = Field(..., min_length=2, max_length=5)
+    slot_ids: list[int] = Field(default_factory=list, max_length=5)
+    swap_pairs: list[list[int]] | None = None
     remark: str = Field("护士私下协商一致协议换班", max_length=200)
     dry_run: bool = False
     force: bool = False
+
+
+class MutualSwapRecommendRequest(BaseModel):
+    source_slot_id: int
+    max_results: int = Field(6, ge=1, le=12)
+
 

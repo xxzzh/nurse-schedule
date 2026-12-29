@@ -116,13 +116,21 @@ def audit_schedule(
 
     # =========================================================================
     # PART 2: SIX-DIMENSION HUMANITY & FAIRNESS AUDIT (100 POINTS)
+    # (Hard clinical safety is NEVER waived; voluntary MUTUAL_SWAP soft rhythm
+    #  deviations are transparently waived so accommodating nurses' personal
+    #  agreements never unfairly penalizes the Head Nurse's audit grade.)
     # =========================================================================
     total_frag_work = 0
     total_frag_rest = 0
+    penalized_frag_work = 0
+    penalized_frag_rest = 0
+    waived_rhythm_cnt = 0
     anti_clockwise_cnt = 0
+    penalized_anti_cw = 0
     senior_night_excess_cnt = 0
     recovery_overload_cnt = 0
     burnout_warning_cnt = 0
+    voluntary_swap_nurse_cnt = 0
 
     nurse_wellbeing_list: list[NurseWellbeingDTO] = []
     std_work_counts: list[int] = []
@@ -146,11 +154,19 @@ def audit_schedule(
         wknd_cnt = sum(1 for sl in n_slots if sl.shift_date.weekday() >= 5)
         tot_cnt = len(n_slots)
 
+        voluntary_swap_cnt = sum(1 for sl in n_slots if sl.source_type == "MUTUAL_SWAP")
+        has_voluntary_swap = voluntary_swap_cnt > 0
+        if has_voluntary_swap:
+            voluntary_swap_nurse_cnt += 1
+
         if not nurse.is_recovery and not nurse.is_pregnant:
             std_work_counts.append(tot_cnt)
-            std_weekend_counts.append(wknd_cnt)
+            # Exclude nurses who voluntarily swapped weekend shifts from triggering unfair spread penalty
+            if not has_voluntary_swap:
+                std_weekend_counts.append(wknd_cnt)
         if nurse.can_take_night() and nurse.age < policy.senior_age_threshold and not nurse.is_trainee:
-            young_night_counts.append(n_cnt)
+            if not has_voluntary_swap:
+                young_night_counts.append(n_cnt)
 
         # Consecutive days & fragmented work/rest
         max_consec = 0
@@ -172,6 +188,13 @@ def audit_schedule(
         total_frag_work += frag_w
         total_frag_rest += frag_r
 
+        # Voluntary swap soft-rhythm waiver: up to 2 frag events per mutual swap slot
+        waive_w = min(frag_w, voluntary_swap_cnt * 2) if has_voluntary_swap else 0
+        waive_r = min(frag_r, voluntary_swap_cnt * 2) if has_voluntary_swap else 0
+        penalized_frag_work += frag_w - waive_w
+        penalized_frag_rest += frag_r - waive_r
+        waived_rhythm_cnt += waive_w + waive_r
+
         # Min rest hours & bio-clock transitions
         min_gap: int | None = None
         personal_anti_cw = 0
@@ -188,6 +211,9 @@ def audit_schedule(
             elif day_diff == 2 and prev_s.shift_code == "E" and next_s.shift_code == "D":
                 personal_anti_cw += 1
         anti_clockwise_cnt += personal_anti_cw
+        waive_cw = min(personal_anti_cw, voluntary_swap_cnt) if has_voluntary_swap else 0
+        penalized_anti_cw += personal_anti_cw - waive_cw
+        waived_rhythm_cnt += waive_cw
 
         # Age & special care checks
         comments: list[str] = []
@@ -235,9 +261,11 @@ def audit_schedule(
                 )
             )
 
-        if frag_r >= 2:
+        if has_voluntary_swap:
+            comments.append("含本人自愿协议换班，已豁免相关节律扣分")
+        if frag_r - waive_r >= 2:
             comments.append(f"出现 {frag_r} 次“上-休-上”碎休，连续休整不足")
-        if frag_w >= 2:
+        if frag_w - waive_w >= 2:
             comments.append(f"出现 {frag_w} 次单日碎班")
 
         # Personal fatigue index (0 - 100)
@@ -249,10 +277,10 @@ def audit_schedule(
         expected_max_load = max(1.0, (num_days / 2.0) * 1.35)
         base_fatigue = (weighted_load / expected_max_load) * 65.0
         extra_fatigue = (
-            frag_r * 7.0
-            + frag_w * 3.5
+            (frag_r - waive_r) * 7.0
+            + (frag_w - waive_w) * 3.5
             + max(0, max_consec - policy.max_consecutive_days) * 20.0
-            + personal_anti_cw * 6.0
+            + (personal_anti_cw - waive_cw) * 6.0
             + nurse.recent_urgent_cover_cnt * 4.0
             + (6.0 if nurse.age >= policy.senior_age_threshold and n_cnt > 0 else 0.0)
         )
@@ -288,11 +316,11 @@ def audit_schedule(
             )
         )
 
-    # Dimension 1: "上2休2" Rhythm Quality (25 pts)
-    rhythm_deduct = total_frag_work * 1.2 + total_frag_rest * 2.5
+    # Dimension 1: "上2休2" Rhythm Quality (25 pts) - uses penalized counts after voluntary swap waiver
+    rhythm_deduct = penalized_frag_work * 1.2 + penalized_frag_rest * 2.5
     dim_rhythm = round(max(0.0, 25.0 - rhythm_deduct), 1)
-    if total_frag_rest > 0:
-        suggestions.append(f"全表存在 {total_frag_rest} 处“上-休-上”单日碎休，建议通过同班互换合并为连续 2 天完整休息。")
+    if penalized_frag_rest > 0:
+        suggestions.append(f"全表存在 {penalized_frag_rest} 处非自愿“上-休-上”单日碎休，建议通过同班互换合并为连续 2 天完整休息。")
 
     # Dimension 2: Night & Weekend & Total Workload Fairness (20 pts)
     work_spread = (max(std_work_counts) - min(std_work_counts)) if len(std_work_counts) >= 2 else 0
@@ -306,9 +334,9 @@ def audit_schedule(
         suggestions.append(f"常规护士总班次极差达 {work_spread} 个班（{work_spread * 8}小时），建议均衡工时。")
 
     # Dimension 3: Biological Clock Clockwise Friendliness (15 pts)
-    dim_bioclock = round(max(0.0, 15.0 - anti_clockwise_cnt * 2.5), 1)
-    if anti_clockwise_cnt > 0:
-        suggestions.append(f"检测到 {anti_clockwise_cnt} 次逆时针/非理想跨班次切换，建议优先保持连续 2 天同班种（白白/小夜小夜/大夜大夜）。")
+    dim_bioclock = round(max(0.0, 15.0 - penalized_anti_cw * 2.5), 1)
+    if penalized_anti_cw > 0:
+        suggestions.append(f"检测到 {penalized_anti_cw} 次非自愿逆时针跨班切换，建议优先保持连续 2 天同班种（白白/小夜小夜/大夜大夜）。")
 
     # Dimension 4: Age & Special Care Protection (20 pts)
     care_deduct = senior_night_excess_cnt * 5.0 + recovery_overload_cnt * 6.0
@@ -328,14 +356,20 @@ def audit_schedule(
     # Dimension 6: Anti-Burnout & Ledger Health (10 pts)
     dim_burnout = round(max(0.0, 10.0 - burnout_warning_cnt * 3.5), 1)
 
+    waiver_suffix = f"（含 {waived_rhythm_cnt} 处自愿协议换班已豁免）" if waived_rhythm_cnt > 0 else ""
     dimensions = [
-        AuditDimensionScore("rhythm", "上2休2节律贴合度", dim_rhythm, 25.0, f"碎班 {total_frag_work} 处，碎休 {total_frag_rest} 处"),
+        AuditDimensionScore("rhythm", "上2休2节律贴合度", dim_rhythm, 25.0, f"碎班 {total_frag_work} 处，碎休 {total_frag_rest} 处{waiver_suffix}"),
         AuditDimensionScore("fairness", "夜班与工时公平度", dim_fairness, 20.0, f"总班极差 {work_spread}，大夜极差 {night_spread}，周末极差 {wknd_spread}"),
-        AuditDimensionScore("bioclock", "生物钟顺时针友好度", dim_bioclock, 15.0, f"逆向跨班切换 {anti_clockwise_cnt} 次"),
+        AuditDimensionScore("bioclock", "生物钟顺时针友好度", dim_bioclock, 15.0, f"逆向跨班切换 {anti_clockwise_cnt} 次（计分 {penalized_anti_cw} 次）"),
         AuditDimensionScore("care", "年龄与特殊人群关怀度", dim_care, 20.0, f"高龄超夜班 {senior_night_excess_cnt} 次，康复超负荷 {recovery_overload_cnt} 人"),
         AuditDimensionScore("capability", "能力强弱搭配均衡度", dim_capability, 10.0, "跨天单班综合能力分布平滑度"),
         AuditDimensionScore("burnout", "应急防过劳与工时守恒", dim_burnout, 10.0, f"防鞭打快牛预警 {burnout_warning_cnt} 人"),
     ]
+
+    if voluntary_swap_nurse_cnt > 0 and hard_violation_cnt == 0:
+        suggestions.append(
+            f"已有 {voluntary_swap_nurse_cnt} 名护士完成自愿协议换班：临床安全硬约束 100% 通过，因本人生活需求产生的节律微差已自动人文豁免，不影响科室评级。"
+        )
 
     humanity_score = round(sum(d.score for d in dimensions), 1)
     is_valid = hard_violation_cnt == 0
