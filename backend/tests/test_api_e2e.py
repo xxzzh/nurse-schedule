@@ -191,3 +191,85 @@ def test_hospital_app_sso_exchange_and_governance(client: TestClient):
     assert gov.status_code == 200
     assert gov.json()["total_nurses"] == 18
 
+
+def test_privacy_safe_voice_sms_and_atomic_mutual_swap(client: TestClient):
+    hn_hdr = login_token(client, "HN001", "admin123")
+    n013_hdr = login_token(client, "N013", "nurse123")
+
+    # 1. Privacy-safe voice & SMS check: submit leave with private reason
+    secret_reason = "私密个人医院复诊隐私信息XYZ"
+    n013_slots = [s for s in client.get("/api/v1/my/schedule", headers=n013_hdr).json() if s["status"] == "ACTIVE"]
+    assert len(n013_slots) >= 1
+    submit = client.post(
+        "/api/v1/my/swap-requests",
+        headers={**n013_hdr, "Idempotency-Key": "idem-privacy-voice-001"},
+        json={"target_slot_id": n013_slots[0]["slot_id"], "reason": secret_reason, "urgency_level": "URGENT"},
+    )
+    assert submit.status_code == 200, submit.text
+    swap_id = submit.json()["id"]
+
+    # Check Head Nurse swap list voice_text & SMS/VOICE_CALL dispatch logs NEVER leak secret_reason
+    swaps = client.get("/api/v1/manage/swap-requests", headers=hn_hdr).json()
+    sw = next(item for item in swaps if item["id"] == swap_id)
+    assert "请假，请查收" in sw["voice_text"]
+    assert secret_reason not in sw["voice_text"]
+
+    # Trigger voice call escalation
+    esc = client.post(f"/api/v1/manage/swap-requests/{swap_id}/escalate-voice", headers=hn_hdr)
+    assert esc.status_code == 200
+    assert len(esc.json()["escalated_calls"]) >= 1
+    assert secret_reason not in esc.json()["escalated_calls"][0]["tts_script"]
+
+    logs = client.get("/api/v1/manage/dispatch-logs", headers=hn_hdr).json()
+    sms_logs = [lg for lg in logs if lg["channel"] == "SMS" and lg["payload"].get("swap_request_id") == swap_id]
+    vc_logs = [lg for lg in logs if lg["channel"] == "VOICE_CALL" and lg["payload"].get("swap_request_id") == swap_id]
+    assert len(sms_logs) >= 1
+    assert len(vc_logs) >= 1
+    assert secret_reason not in sms_logs[0]["payload"]["sms_content"]
+    assert secret_reason not in vc_logs[0]["payload"]["tts_script"]
+
+    # 2. Atomic 2-nurse mutual swap (Dry-run -> Execute)
+    plans = client.get("/api/v1/manage/plans", headers=hn_hdr).json()
+    plan_id = plans[0]["id"]
+    detail = client.get(f"/api/v1/manage/plans/{plan_id}", headers=hn_hdr).json()
+    active_slots = [s for s in detail["slots"] if s["status"] == "ACTIVE"]
+
+    # Find any valid 2-nurse pair of same-shift slots on different dates via dry_run
+    valid_pair = None
+    day_slots = [s for s in active_slots if s["shift_code"] == "D"]
+    for i in range(len(day_slots)):
+        for j in range(i + 1, len(day_slots)):
+            a, b = day_slots[i], day_slots[j]
+            if a["nurse_id"] == b["nurse_id"] or a["shift_date"] == b["shift_date"]:
+                continue
+            dry = client.post(
+                f"/api/v1/manage/plans/{plan_id}/mutual-swap",
+                headers=hn_hdr,
+                json={"slot_ids": [a["id"], b["id"]], "dry_run": True},
+            )
+            if dry.status_code == 200 and dry.json()["can_execute"]:
+                valid_pair = (a, b)
+                break
+        if valid_pair:
+            break
+
+    assert valid_pair is not None, "Expected at least one conflict-free 2-nurse mutual swap pair"
+    sa, sb = valid_pair
+    exec_res = client.post(
+        f"/api/v1/manage/plans/{plan_id}/mutual-swap",
+        headers=hn_hdr,
+        json={"slot_ids": [sa["id"], sb["id"]], "remark": "两位护士私下协议换白班", "dry_run": False},
+    )
+    assert exec_res.status_code == 200, exec_res.text
+    assert exec_res.json()["ok"] is True
+
+    # Confirm swapped slots are now locked & swapped atomically, leaving everyone else untouched
+    detail_after = client.get(f"/api/v1/manage/plans/{plan_id}", headers=hn_hdr).json()
+    after_a = next(s for s in detail_after["slots"] if s["id"] == sa["id"])
+    after_b = next(s for s in detail_after["slots"] if s["id"] == sb["id"])
+    assert after_a["nurse_id"] == sb["nurse_id"]
+    assert after_b["nurse_id"] == sa["nurse_id"]
+    assert after_a["is_locked"] is True and after_a["source_type"] == "MUTUAL_SWAP"
+    assert after_b["is_locked"] is True and after_b["source_type"] == "MUTUAL_SWAP"
+
+

@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { LogOut, Smartphone, Stethoscope } from 'lucide-react';
+import { LogOut, Smartphone, Stethoscope, Volume2, VolumeX } from 'lucide-react';
 import { apiFetch, connectNotificationWS, getToken, setToken } from './api';
 import { HeadNursePortal } from './components/HeadNursePortal';
 import { HospitalAppSimulator } from './components/HospitalAppSimulator';
 import { LoginView } from './components/LoginView';
 import { NursePortal } from './components/NursePortal';
 import { UserSafeInfo } from './types';
+import { isVoiceMuted, setVoiceMuted, speakPrivacySafeAlert } from './utils/voiceAlert';
 
 const ROLE_CN: Record<string, string> = {
   NURSE: '普通护士（个人端）',
@@ -17,6 +18,7 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<UserSafeInfo | null>(null);
   const [checking, setChecking] = useState(true);
   const [viewMode, setViewMode] = useState<'pc' | 'hospital_app'>('pc');
+  const [muted, setMuted] = useState<boolean>(() => isVoiceMuted());
   const [toast, setToast] = useState<string>('');
   const [wsTick, setWsTick] = useState(0);
 
@@ -26,7 +28,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(''), 4500);
+    const t = setTimeout(() => setToast(''), 4800);
     return () => clearTimeout(t);
   }, [toast]);
 
@@ -43,12 +45,16 @@ export const App: React.FC = () => {
       .finally(() => setChecking(false));
   }, []);
 
-  // Connect real-time WebSocket notification channel after login
+  // Connect real-time WebSocket notification channel + automatic privacy-safe voice alert
   useEffect(() => {
     const token = getToken();
     if (!user || !token) return;
     const ws = connectNotificationWS(token, (msg) => {
       showToast(`【实时通知】${msg.title}`);
+      if (msg.event_type === 'SWAP_REQUESTED' && typeof msg.payload?.voice_text === 'string') {
+        // Speaks ONLY "某某何时何班次请假，请查收" — NEVER speaks the personal leave reason!
+        speakPrivacySafeAlert(msg.payload.voice_text);
+      }
       setWsTick((v) => v + 1);
     });
     const hb = setInterval(() => {
@@ -59,6 +65,13 @@ export const App: React.FC = () => {
       ws.close();
     };
   }, [user, showToast]);
+
+  const toggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    setVoiceMuted(next);
+    showToast(next ? '已静音动态语音播报' : '已开启隐私保护动态语音播报（仅播报姓名、日期与班次）');
+  };
 
   const handleLogout = () => {
     setToken(null);
@@ -103,6 +116,16 @@ export const App: React.FC = () => {
           <span className="brand-sub">{user.dept_name}</span>
         </div>
         <div className="topbar-right">
+          {user.role !== 'NURSE' && (
+            <button
+              className="btn btn-sm"
+              onClick={toggleMute}
+              title="护士请假时仅语音播报「某某何时何班次请假，请查收」，绝不播报隐私事由"
+            >
+              {muted ? <VolumeX size={14} color="#64748b" /> : <Volume2 size={14} color="#0f766e" />}
+              {muted ? '语音已静音' : '语音播报开'}
+            </button>
+          )}
           <button
             className="btn btn-sm"
             style={{ background: '#f0fdfa', borderColor: '#0f766e', color: '#0f766e' }}

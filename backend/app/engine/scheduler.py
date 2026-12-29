@@ -36,17 +36,20 @@ def generate_schedule(
     templates: dict[ShiftCode, ShiftTemplateDTO] | None = None,
     unavailabilities: list[UnavailabilityDTO] | None = None,
     locked_slots: list[SlotDTO] | None = None,
+    prev_boundary_slots: list[SlotDTO] | None = None,
     max_time_seconds: float = 5.0,
 ) -> ScheduleResult:
     """
     Generate an optimal / high-humanity 3-shift 2-on-2-off nurse schedule using Google OR-Tools CP-SAT.
     Respects clinical hard constraints (headcount, 16h rest, max consecutive days, seniority/capability,
-    mentor pairing, pregnant/lactating/no-night protection) and optimizes humanity soft objectives.
+    mentor pairing, pregnant/lactating/no-night protection, and cross-period boundary history from
+    previous cycle's last 2 days) and optimizes humanity soft objectives.
     """
     policy = policy or DeptPolicyDTO()
     templates = templates or DEFAULT_SHIFT_TEMPLATES
     unavailabilities = unavailabilities or []
     locked_slots = locked_slots or []
+    prev_boundary_slots = prev_boundary_slots or []
 
     dates = build_date_range(start_date, end_date)
     num_days = len(dates)
@@ -143,6 +146,32 @@ def generate_schedule(
                 ni = nurse_id_to_idx[slot.nurse_id]
                 di = date_to_idx[slot.shift_date]
                 model.Add(x[ni, di, slot.shift_code] == 1)
+
+    # 2.4 Cross-period boundary guard (prevent end-of-previous-month swaps from causing
+    # reverse shifts or 3+ consecutive days on Day 0 / Day 1 of the new cycle)
+    if prev_boundary_slots and num_days >= 1:
+        from datetime import timedelta
+        day_minus_1 = start_date - timedelta(days=1)
+        day_minus_2 = start_date - timedelta(days=2)
+        prev_by_nurse: dict[int, dict[date, ShiftCode]] = {}
+        for ps in prev_boundary_slots:
+            if ps.status == "ACTIVE" and ps.nurse_id in nurse_id_to_idx:
+                prev_by_nurse.setdefault(nurse_id_to_idx[ps.nurse_id], {})[ps.shift_date] = ps.shift_code
+
+        for ni, pmap in prev_by_nurse.items():
+            s_m1 = pmap.get(day_minus_1)
+            s_m2 = pmap.get(day_minus_2)
+            # Enforce >=16h rest across boundary (day -1 -> day 0)
+            if s_m1 is not None:
+                for s1, s2 in FORBIDDEN_NEXT_DAY_PAIRS:
+                    if s_m1 == s1:
+                        model.Add(x[ni, 0, s2] == 0)
+            # Enforce max_consecutive_days across boundary
+            if policy.max_consecutive_days == 2:
+                if s_m2 is not None and s_m1 is not None:
+                    model.Add(work[ni, 0] == 0)  # Already worked day -2 and day -1
+                elif s_m1 is not None and num_days >= 2:
+                    model.Add(work[ni, 0] + work[ni, 1] <= 1)  # Worked day -1 -> can't work both day 0 & day 1
 
     # 3. SOFT OBJECTIVES (Humanity & Fairness Optimization)
     penalties: list[cp_model.LinearExpr] = []

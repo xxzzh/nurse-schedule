@@ -170,3 +170,15 @@ class SwapApproveRequest(BaseModel):
 
 class SwapRejectRequest(BaseModel):
     review_comment: str = Field(..., min_length=1, max_length=300)
+
+
+class MutualSwapRequest(BaseModel):
+    """
+    Atomic 2-nurse mutual swap or N-nurse cyclic rotation (e.g., [slotA, slotB] swaps A<->B;
+    [slotA, slotB, slotC] rotates A->B's shift, B->C's shift, C->A's shift).
+    """
+    slot_ids: list[int] = Field(..., min_length=2, max_length=5)
+    remark: str = Field("护士私下协商一致协议换班", max_length=200)
+    dry_run: bool = False
+    force: bool = False
+

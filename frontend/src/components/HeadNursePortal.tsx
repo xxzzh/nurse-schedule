@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeftRight,
   BarChart3,
   CalendarDays,
   CheckCircle2,
@@ -8,6 +9,7 @@ import {
   Edit3,
   HeartHandshake,
   Lock,
+  PhoneCall,
   Play,
   RefreshCw,
   Send,
@@ -15,18 +17,22 @@ import {
   Sparkles,
   Unlock,
   Users,
+  Volume2,
 } from 'lucide-react';
 import { apiFetch } from '../api';
 import {
   AuditReport,
+  DispatchLogItem,
   GovernanceOverview,
   ManageSwapRequestItem,
+  MutualSwapDryRunResult,
   NurseProfileManageItem,
   PlanDetailResponse,
   PlanSlotManage,
   SchedulePlanSummary,
   UserSafeInfo,
 } from '../types';
+import { speakPrivacySafeAlert } from '../utils/voiceAlert';
 
 interface Props {
   user: UserSafeInfo;
@@ -68,7 +74,14 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const [planDetail, setPlanDetail] = useState<PlanDetailResponse | null>(null);
   const [swaps, setSwaps] = useState<ManageSwapRequestItem[]>([]);
   const [governance, setGovernance] = useState<GovernanceOverview | null>(null);
+  const [dispatchLogs, setDispatchLogs] = useState<DispatchLogItem[]>([]);
   const [loading, setLoading] = useState(false);
+
+  // Mutual agreement swap modal state (2 or more nurses)
+  const [showMutualModal, setShowMutualModal] = useState(false);
+  const [mutualSlotIds, setMutualSlotIds] = useState<number[]>([]);
+  const [mutualRemark, setMutualRemark] = useState('护士私下协商一致协议换班');
+  const [mutualPreview, setMutualPreview] = useState<MutualSwapDryRunResult | null>(null);
 
   // Selected candidate plan index per swap request
   const [selectedPlanIdxMap, setSelectedPlanIdxMap] = useState<Record<number, number>>({});
@@ -92,16 +105,18 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const loadCore = useCallback(async () => {
     setLoading(true);
     try {
-      const [ns, ps, sw, gov] = await Promise.all([
+      const [ns, ps, sw, gov, dlogs] = await Promise.all([
         apiFetch<NurseProfileManageItem[]>('/api/v1/manage/nurses'),
         apiFetch<SchedulePlanSummary[]>('/api/v1/manage/plans'),
         apiFetch<ManageSwapRequestItem[]>('/api/v1/manage/swap-requests'),
         apiFetch<GovernanceOverview>('/api/v1/manage/governance'),
+        apiFetch<DispatchLogItem[]>('/api/v1/manage/dispatch-logs'),
       ]);
       setNurses(ns);
       setPlans(ps);
       setSwaps(sw);
       setGovernance(gov);
+      setDispatchLogs(dlogs);
       setSelectedPlanId((prev) => {
         if (prev && ps.some((p) => p.id === prev)) return prev;
         return ps.length > 0 ? ps[0].id : null;
@@ -277,6 +292,61 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
     }
   };
 
+  const handleEscalateVoice = async (sw: ManageSwapRequestItem) => {
+    try {
+      const res = await apiFetch<{ escalated_calls: { phone: string; tts_script: string }[] }>(
+        `/api/v1/manage/swap-requests/${sw.id}/escalate-voice`,
+        { method: 'POST' },
+      );
+      const script = res.escalated_calls[0]?.tts_script || sw.voice_text || '';
+      if (script) speakPrivacySafeAlert(script, true);
+      onToast(`已触发自动语音外呼至护士长手机（已隐藏请假事由保护隐私）`);
+      await loadCore();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '触发语音外呼失败');
+    }
+  };
+
+  const handleRunMutualDryRun = async () => {
+    if (!selectedPlanId || mutualSlotIds.length < 2) {
+      onToast('请至少选择 2 位不同护士的班次槽位进行协议互换/轮换');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await apiFetch<MutualSwapDryRunResult>(`/api/v1/manage/plans/${selectedPlanId}/mutual-swap`, {
+        method: 'POST',
+        body: JSON.stringify({ slot_ids: mutualSlotIds, remark: mutualRemark, dry_run: true }),
+      });
+      setMutualPreview(res);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '沙盒预检失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCommitMutualSwap = async () => {
+    if (!selectedPlanId || mutualSlotIds.length < 2) return;
+    setLoading(true);
+    try {
+      const res = await apiFetch<MutualSwapDryRunResult>(`/api/v1/manage/plans/${selectedPlanId}/mutual-swap`, {
+        method: 'POST',
+        body: JSON.stringify({ slot_ids: mutualSlotIds, remark: mutualRemark, dry_run: false }),
+      });
+      onToast(`协议换班已原子生效并自动锁定！其余同事纹丝不动，换班后人性化得分 ${res.after_score} (${res.after_grade}级)`);
+      setShowMutualModal(false);
+      setMutualSlotIds([]);
+      setMutualPreview(null);
+      await loadCore();
+      await loadPlanDetail(selectedPlanId);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : '协议换班执行失败');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const handleSaveNurseProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editNurse) return;
@@ -393,9 +463,23 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               {!isReadOnlyDirector && (
-                <button className="btn btn-primary" onClick={() => setShowGenModal(true)} disabled={loading}>
-                  <Sparkles size={15} /> 一键智能排班 (OR-Tools)
-                </button>
+                <>
+                  <button
+                    className="btn"
+                    style={{ borderColor: '#0f766e', color: '#0f766e', background: '#f0fdfa' }}
+                    onClick={() => {
+                      setMutualSlotIds([]);
+                      setMutualPreview(null);
+                      setShowMutualModal(true);
+                    }}
+                    disabled={loading || !selectedPlanId}
+                  >
+                    <ArrowLeftRight size={15} /> 协议换班 (2人/多人)
+                  </button>
+                  <button className="btn btn-primary" onClick={() => setShowGenModal(true)} disabled={loading}>
+                    <Sparkles size={15} /> 一键智能排班 (OR-Tools)
+                  </button>
+                </>
               )}
               <button className="btn" onClick={handleRunAudit} disabled={loading || !selectedPlanId}>
                 <HeartHandshake size={15} /> 执行有效性+人性化审查
@@ -482,6 +566,7 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                                 </span>
                                 {sl.source_type === 'URGENT_COVER' && <div style={{ fontSize: 10, color: '#1d4ed8', fontWeight: 700 }}>顶班</div>}
                                 {sl.source_type === 'MAKEUP_SHIFT' && <div style={{ fontSize: 10, color: '#b45309', fontWeight: 700 }}>补班</div>}
+                                {sl.source_type === 'MUTUAL_SWAP' && <div style={{ fontSize: 10, color: '#0f766e', fontWeight: 700 }}>协议换</div>}
                               </div>
                             )}
                           </td>
@@ -688,7 +773,21 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                     </div>
 
                     {isOpen && !isReadOnlyDirector && (
-                      <div style={{ display: 'flex', gap: 8 }}>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          className="btn btn-sm"
+                          title="仅语音播报姓名、日期与班次，绝不念出私密事由"
+                          onClick={() => {
+                            const txt = sw.voice_text || `${sw.applicant_name}${sw.target_date}${sw.target_shift_name}请假，请查收。`;
+                            speakPrivacySafeAlert(txt, true);
+                            onToast(`语音播报中：「${txt}」`);
+                          }}
+                        >
+                          <Volume2 size={13} /> 语音播报(隐事由)
+                        </button>
+                        <button className="btn btn-sm" onClick={() => handleEscalateVoice(sw)}>
+                          <PhoneCall size={13} /> 模拟超时语音外呼
+                        </button>
                         <button className="btn btn-sm" onClick={() => handleRecalcSwap(sw.id)}>
                           <RefreshCw size={13} /> 重算最新方案
                         </button>
@@ -738,6 +837,53 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
               );
             })
           )}
+
+          {/* Multi-Channel SMS & Voice Call Privacy-Safe Dispatch Log */}
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title"><PhoneCall size={17} color="#0f766e" /> 短信 / 动态语音 / 电话外呼多通道通知日志（隐私脱敏验证）</h2>
+              <span style={{ fontSize: 12, color: '#64748b' }}>语音与短信仅告知「某某何时何班次请假，请查收」，严禁泄露请假事由</span>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>通知通道</th>
+                    <th>接收人 / 手机</th>
+                    <th>隐私脱敏播报/短信内容</th>
+                    <th>状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dispatchLogs.slice(0, 12).map((lg) => (
+                    <tr key={lg.id}>
+                      <td style={{ fontSize: 12, color: '#64748b', whiteSpace: 'nowrap' }}>{lg.created_at?.replace('T', ' ').slice(5, 19)}</td>
+                      <td>
+                        <span className={`tag ${lg.channel === 'VOICE_CALL' ? 'tag-err' : lg.channel === 'SMS' ? 'tag-warn' : 'tag-float'}`}>
+                          {lg.channel === 'VOICE_CALL' ? '📞 电话语音外呼' : lg.channel === 'SMS' ? '💬 短信通知' : '🔔 实时推送/语音'}
+                        </span>
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        <strong>{lg.recipient_name}</strong>
+                        <div style={{ color: '#64748b' }}>{lg.recipient_phone || '-'}</div>
+                      </td>
+                      <td style={{ fontSize: 12 }}>
+                        {typeof lg.payload?.sms_content === 'string'
+                          ? lg.payload.sms_content
+                          : typeof lg.payload?.tts_script === 'string'
+                            ? lg.payload.tts_script
+                            : typeof lg.payload?.voice_text === 'string'
+                              ? lg.payload.voice_text
+                              : lg.title}
+                      </td>
+                      <td><span className="tag tag-ok">{lg.delivery_status}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
         </div>
       )}
 
@@ -871,6 +1017,111 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                   ))}
                 </tbody>
               </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== MODAL: ATOMIC MUTUAL SWAP (2 OR MORE NURSES) ==================== */}
+      {showMutualModal && planDetail && (
+        <div className="modal-backdrop" onClick={() => setShowMutualModal(false)}>
+          <div className="modal-card" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+            <h3 style={{ marginTop: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <ArrowLeftRight size={18} color="#0f766e" /> 护士私下协议换班（2人互换 / 多人轮换 · 0 影响他人）
+            </h3>
+            <p style={{ fontSize: 13, color: '#475569', marginTop: 0 }}>
+              选择 2~5 位不同护士的已排班次，系统将按所选顺序形成<strong>闭环互换</strong>（2人即 A↔B 互换；3人即 A→B→C→A 轮换），先沙盒校验 16h 反倒班、连上 3 天、骨干配比与孕期保护，确认无误后<strong>原子落库并自动锁定</strong>，全科其他同事纹丝不动。
+            </p>
+
+            <div className="form-group">
+              <label>第一步：添加参与协议换班的班次（已选 {mutualSlotIds.length} 个）</label>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <select
+                  defaultValue=""
+                  onChange={(e) => {
+                    const sid = Number(e.target.value);
+                    if (!sid) return;
+                    if (!mutualSlotIds.includes(sid)) {
+                      setMutualSlotIds((prev) => [...prev, sid]);
+                      setMutualPreview(null);
+                    }
+                    e.target.value = '';
+                  }}
+                >
+                  <option value="">-- 选择要加入互换环的班次槽位 --</option>
+                  {planDetail.slots
+                    .filter((s) => s.status === 'ACTIVE' && !mutualSlotIds.includes(s.id))
+                    .map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.shift_date} · {SHIFT_SHORT[s.shift_code]} · {s.nurse_name}
+                      </option>
+                    ))}
+                </select>
+                {mutualSlotIds.length > 0 && (
+                  <button type="button" className="btn btn-sm" onClick={() => { setMutualSlotIds([]); setMutualPreview(null); }}>
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {mutualSlotIds.length > 0 && (
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: 10, marginBottom: 12 }}>
+                <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>当前待换班次序列：</div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                  {mutualSlotIds.map((sid, idx) => {
+                    const s = planDetail.slots.find((item) => item.id === sid);
+                    if (!s) return null;
+                    return (
+                      <span key={sid} className="tag tag-float" style={{ padding: '4px 9px', fontSize: 12 }}>
+                        {idx + 1}. {s.nurse_name} ({s.shift_date} {SHIFT_SHORT[s.shift_code]})
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="form-group">
+              <label>协议换班备注</label>
+              <input className="input" value={mutualRemark} onChange={(e) => setMutualRemark(e.target.value)} />
+            </div>
+
+            {mutualPreview && (
+              <div style={{ border: `1.5px solid ${mutualPreview.can_execute ? '#15803d' : '#dc2626'}`, background: mutualPreview.can_execute ? '#f0fdf4' : '#fef2f2', borderRadius: 10, padding: 12, marginBottom: 14 }}>
+                <div style={{ fontWeight: 700, fontSize: 13, color: mutualPreview.can_execute ? '#15803d' : '#dc2626', marginBottom: 6 }}>
+                  {mutualPreview.can_execute
+                    ? `✅ 沙盒预检通过！0 硬违规，全科人性化得分：${mutualPreview.before_score} → ${mutualPreview.after_score} (${mutualPreview.after_grade}级)`
+                    : `❌ 沙盒预检拦截：存在 ${mutualPreview.hard_errors?.length} 项临床安全冲突！`}
+                </div>
+                <div style={{ fontSize: 12, color: '#334155', marginBottom: 6 }}>
+                  {mutualPreview.swap_preview.map((p) => (
+                    <div key={p.slot_id}>
+                      • {p.shift_date} {p.shift_name}：<strong>{p.from_nurse_name}</strong> ➔ 改为 <strong>{p.to_nurse_name}</strong>
+                    </div>
+                  ))}
+                </div>
+                {mutualPreview.hard_errors && mutualPreview.hard_errors.length > 0 && (
+                  <div style={{ fontSize: 12, color: '#b91c1c' }}>
+                    {mutualPreview.hard_errors.map((err, i) => <div key={i}>⚠ {err}</div>)}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+              <button type="button" className="btn" onClick={() => setShowMutualModal(false)}>取消</button>
+              <button type="button" className="btn" onClick={handleRunMutualDryRun} disabled={loading || mutualSlotIds.length < 2}>
+                沙盒预检冲突
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={handleCommitMutualSwap}
+                disabled={loading || !mutualPreview?.can_execute}
+              >
+                确认原子互换并锁定（不影响他人）
+              </button>
             </div>
           </div>
         </div>

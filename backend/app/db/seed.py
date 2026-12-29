@@ -30,7 +30,7 @@ from app.services.engine_adapter import (
     save_audit_report,
     serialize_swap_plan,
 )
-from app.services.notification_hub import enqueue_notification
+from app.services.notification_hub import enqueue_head_nurse_leave_alerts, enqueue_notification
 
 
 SEED_NURSES = [
@@ -333,15 +333,16 @@ def seed_initial_data(db: Session) -> None:
             db.add(swap_demo)
             db.flush()
 
-            enqueue_notification(
+            enqueue_head_nurse_leave_alerts(
                 db=db,
-                recipient_id=head_nurse.id,
-                event_type="SWAP_REQUESTED",
-                title=f"【紧急】待审批请假：{n011.full_name} ({n011_slot.shift_date} {SHIFT_CN.get(n011_slot.shift_code, '')})",
-                payload={
-                    "swap_request_id": swap_demo.id,
-                    "message": f"{n011.full_name} 提交了班前临时请假，系统已预计算 {len(cand_plans)} 套顶班+补班方案，请前往“突发请假审批中心”处理。",
-                },
+                head_nurse_id=head_nurse.id,
+                head_nurse_phone=head_nurse.phone,
+                dept_name=dept.name,
+                swap_request_id=swap_demo.id,
+                applicant_name=n011.full_name,
+                shift_date=n011_slot.shift_date,
+                shift_code=n011_slot.shift_code,
+                urgency_level="URGENT",
             )
 
     db.commit()

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowLeftRight,
   BarChart3,
   CheckCircle2,
   ChevronLeft,
@@ -12,6 +13,7 @@ import {
   ShieldAlert,
   Sparkles,
   Users,
+  Volume2,
   X,
 } from 'lucide-react';
 import { apiFetch } from '../api';
@@ -19,12 +21,14 @@ import {
   AuditReport,
   GovernanceOverview,
   ManageSwapRequestItem,
+  MutualSwapDryRunResult,
   NurseProfileManageItem,
   PlanDetailResponse,
   PlanSlotManage,
   SchedulePlanSummary,
   UserSafeInfo,
 } from '../types';
+import { speakPrivacySafeAlert } from '../utils/voiceAlert';
 
 interface Props {
   user: UserSafeInfo;
@@ -76,7 +80,9 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
   const [busy, setBusy] = useState(false);
 
   // Slide-up drawers inside the phone frame
-  const [drawer, setDrawer] = useState<'none' | 'audit' | 'nurses' | 'generate' | 'governance'>('none');
+  const [drawer, setDrawer] = useState<'none' | 'audit' | 'nurses' | 'generate' | 'governance' | 'mutual'>('none');
+  const [mutualIds, setMutualIds] = useState<number[]>([]);
+  const [mutualPreview, setMutualPreview] = useState<MutualSwapDryRunResult | null>(null);
   const [editNurse, setEditNurse] = useState<NurseProfileManageItem | null>(null);
   const [editSlot, setEditSlot] = useState<PlanSlotManage | null>(null);
   const [slotNurseId, setSlotNurseId] = useState<number>(0);
@@ -385,7 +391,21 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
               <div key={sw.id} style={{ border: '1px solid #fecaca', background: '#fff5f5', borderRadius: 10, padding: 10, marginBottom: 8 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 13 }}>
                   <strong>{sw.applicant_name} · {sw.target_date} {sw.target_shift_name}</strong>
-                  {sw.urgency_level === 'URGENT' && <span className="tag tag-err" style={{ margin: 0 }}>紧急</span>}
+                  <div style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="m-icon-btn"
+                      title="播报隐私安全语音（不念事由）"
+                      onClick={() => {
+                        const txt = sw.voice_text || `${sw.applicant_name}${sw.target_date}${sw.target_shift_name}请假，请查收。`;
+                        speakPrivacySafeAlert(txt, true);
+                        onToast(`语音播报：「${txt}」`);
+                      }}
+                    >
+                      <Volume2 size={13} color="#0f766e" />
+                    </button>
+                    {sw.urgency_level === 'URGENT' && <span className="tag tag-err" style={{ margin: 0 }}>紧急</span>}
+                  </div>
                 </div>
                 <div style={{ fontSize: 12, color: '#475569', margin: '4px 0 8px' }}>事由：{sw.reason}</div>
 
@@ -434,10 +454,16 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
       {/* Compact Bottom Module Action Dock */}
       <div className="m-dock">
         {!isDirector && (
-          <button className="m-dock-btn" onClick={() => setDrawer('generate')}>
-            <Sparkles size={15} />
-            <span>一键排班</span>
-          </button>
+          <>
+            <button className="m-dock-btn" onClick={() => { setMutualIds([]); setMutualPreview(null); setDrawer('mutual'); }}>
+              <ArrowLeftRight size={15} />
+              <span>协议换班</span>
+            </button>
+            <button className="m-dock-btn" onClick={() => setDrawer('generate')}>
+              <Sparkles size={15} />
+              <span>一键排班</span>
+            </button>
+          </>
         )}
         <button className="m-dock-btn" onClick={() => setDrawer('nurses')}>
           <Users size={15} />
@@ -452,6 +478,96 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
           <span>督导日志</span>
         </button>
       </div>
+
+      {/* ==================== DRAWER: MOBILE MUTUAL SWAP ==================== */}
+      {drawer === 'mutual' && planDetail && (
+        <div className="m-sheet-backdrop" onClick={() => setDrawer('none')}>
+          <div className="m-sheet m-sheet-tall" onClick={(e) => e.stopPropagation()}>
+            <div className="m-sheet-header">
+              <strong>协议换班（2人互换 / 多人轮换）</strong>
+              <button className="m-icon-btn" onClick={() => setDrawer('none')}><X size={16} /></button>
+            </div>
+            <p style={{ fontSize: 11, color: '#64748b', marginTop: 0 }}>
+              选 2~5 位不同护士的班次，沙盒预检无冲突后原子互换并锁定，绝不打乱全科其他同事。
+            </p>
+            <div className="form-group">
+              <select
+                defaultValue=""
+                onChange={(e) => {
+                  const sid = Number(e.target.value);
+                  if (sid && !mutualIds.includes(sid)) {
+                    setMutualIds((prev) => [...prev, sid]);
+                    setMutualPreview(null);
+                  }
+                  e.target.value = '';
+                }}
+              >
+                <option value="">-- 添加参与换班的班次 ({mutualIds.length}已选) --</option>
+                {planDetail.slots.filter((s) => s.status === 'ACTIVE' && !mutualIds.includes(s.id)).map((s) => (
+                  <option key={s.id} value={s.id}>{s.shift_date} · {s.shift_code} · {s.nurse_name}</option>
+                ))}
+              </select>
+            </div>
+            {mutualIds.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 8 }}>
+                {mutualIds.map((sid, idx) => {
+                  const s = planDetail.slots.find((it) => it.id === sid);
+                  return s ? <span key={sid} className="tag tag-float">{idx + 1}. {s.nurse_name}({s.shift_date.slice(5)} {s.shift_code})</span> : null;
+                })}
+              </div>
+            )}
+            {mutualPreview && (
+              <div style={{ fontSize: 11, padding: 8, borderRadius: 8, marginBottom: 10, background: mutualPreview.can_execute ? '#f0fdf4' : '#fef2f2', color: mutualPreview.can_execute ? '#15803d' : '#b91c1c' }}>
+                {mutualPreview.can_execute
+                  ? `✅ 预检通过！人性化得分 ${mutualPreview.before_score} → ${mutualPreview.after_score}`
+                  : `❌ 冲突拦截：${mutualPreview.hard_errors?.join('；')}`}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm"
+                style={{ flex: 1, justifyContent: 'center' }}
+                disabled={mutualIds.length < 2}
+                onClick={async () => {
+                  try {
+                    const res = await apiFetch<MutualSwapDryRunResult>(`/api/v1/manage/plans/${planDetail.plan.id}/mutual-swap`, {
+                      method: 'POST',
+                      body: JSON.stringify({ slot_ids: mutualIds, dry_run: true }),
+                    });
+                    setMutualPreview(res);
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : '预检失败');
+                  }
+                }}
+              >
+                沙盒预检
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                style={{ flex: 2, justifyContent: 'center' }}
+                disabled={!mutualPreview?.can_execute}
+                onClick={async () => {
+                  try {
+                    await apiFetch(`/api/v1/manage/plans/${planDetail.plan.id}/mutual-swap`, {
+                      method: 'POST',
+                      body: JSON.stringify({ slot_ids: mutualIds, dry_run: false }),
+                    });
+                    onToast('协议换班已原子生效并自动锁定，已通知参与护士！');
+                    setDrawer('none');
+                    await loadAll();
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : '执行失败');
+                  }
+                }}
+              >
+                确认原子互换
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ==================== DRAWER: AUDIT & WELLBEING ==================== */}
       {drawer === 'audit' && audit && (

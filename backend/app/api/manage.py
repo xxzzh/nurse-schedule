@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
@@ -10,13 +10,15 @@ from app.core.concurrency import dept_lock_manager
 from app.core.security import hash_password, require_roles
 from app.db.session import get_db
 from app.engine import audit_schedule, compute_emergency_swap_plans, generate_schedule
-from app.engine.validator import check_nurse_window_constraints
+from app.engine.types import SlotDTO
+from app.engine.validator import check_nurse_window_constraints, check_shift_composition
 from app.models.orm import (
     AuditReportRecord,
     Department,
     NurseProfile,
     NurseUnavailability,
     NurseWorkLedger,
+    OutboxNotification,
     ScheduleAuditLog,
     SchedulePlan,
     ScheduleSlot,
@@ -27,6 +29,7 @@ from app.models.orm import (
 from app.schemas.api import (
     DeptPolicyUpdate,
     GeneratePlanRequest,
+    MutualSwapRequest,
     NurseCreateRequest,
     NurseProfileManageItem,
     NurseProfileUpdate,
@@ -46,7 +49,11 @@ from app.services.engine_adapter import (
     serialize_audit_report,
     serialize_swap_plan,
 )
-from app.services.notification_hub import enqueue_notification
+from app.services.notification_hub import (
+    build_privacy_safe_voice_prompt,
+    enqueue_notification,
+    trigger_voice_call_escalation,
+)
 
 router = APIRouter(prefix="/api/v1/manage", tags=["护士长及管理工作台"])
 SHIFT_CN = {"D": "白班", "E": "小夜班", "N": "大夜班"}
@@ -281,6 +288,28 @@ def generate_new_plan(
         nurses_dto = load_dept_nurses(db, current_user.dept_id)
         unavails = load_unavailabilities(db, [n.nurse_id for n in nurses_dto], body.start_date, body.end_date)
 
+        # Load previous cycle's last 2 days as cross-period boundary guard
+        prev_start = body.start_date - timedelta(days=2)
+        prev_end = body.start_date - timedelta(days=1)
+        prev_rows = db.scalars(
+            select(ScheduleSlot).where(
+                ScheduleSlot.dept_id == current_user.dept_id,
+                ScheduleSlot.status == "ACTIVE",
+                ScheduleSlot.shift_date >= prev_start,
+                ScheduleSlot.shift_date <= prev_end,
+            )
+        ).all()
+        prev_boundary = [
+            SlotDTO(
+                nurse_id=r.nurse_id,
+                shift_date=r.shift_date,
+                shift_code=r.shift_code,  # type: ignore[arg-type]
+                slot_id=r.id,
+                status=r.status,
+            )
+            for r in prev_rows
+        ]
+
         gen = generate_schedule(
             nurses=nurses_dto,
             start_date=body.start_date,
@@ -288,6 +317,7 @@ def generate_new_plan(
             policy=policy,
             templates=templates,
             unavailabilities=unavails,
+            prev_boundary_slots=prev_boundary,
             max_time_seconds=body.max_time_seconds,
         )
         if gen.status not in ("OPTIMAL", "FEASIBLE"):
@@ -449,6 +479,168 @@ def update_slot_manually(
         return {"ok": True, "slot_version": slot.version, "audit": serialize_audit_report(report)}
 
 
+@router.post("/plans/{plan_id}/mutual-swap")
+def execute_mutual_swap(
+    plan_id: int,
+    body: MutualSwapRequest,
+    current_user: User = Depends(require_roles("HEAD_NURSE")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """
+    Atomic 2-nurse or N-nurse private agreement mutual swap (cyclic rotation of slot_ids).
+    - Does NOT touch any other nurse in the published schedule!
+    - Supports `dry_run=True` sandbox pre-check (verifies 16h rest, <=2 consecutive days,
+      seniority/capability/mentor composition, pregnant/no-night red lines, and before/after score).
+    - On commit (`dry_run=False`), atomically swaps all selected slots in one DB transaction,
+      locks them, bumps snapshot hash, notifies all involved nurses, and writes audit logs.
+    """
+    if len(set(body.slot_ids)) != len(body.slot_ids):
+        raise HTTPException(status_code=400, detail="不能选择重复的班次槽位")
+
+    with dept_lock_manager.acquire(current_user.dept_id):
+        plan = db.get(SchedulePlan, plan_id)
+        if plan is None or plan.dept_id != current_user.dept_id:
+            raise HTTPException(status_code=404, detail="排班计划不存在")
+
+        slot_rows: list[ScheduleSlot] = []
+        for sid in body.slot_ids:
+            row = db.get(ScheduleSlot, sid)
+            if row is None or row.plan_id != plan.id or row.status != "ACTIVE":
+                raise HTTPException(status_code=404, detail=f"班次槽位 #{sid} 不存在或已失效")
+            slot_rows.append(row)
+
+        orig_nurse_ids = [r.nurse_id for r in slot_rows]
+        if len(set(orig_nurse_ids)) != len(orig_nurse_ids):
+            raise HTTPException(status_code=400, detail="协议换班所选班次必须属于不同的护士")
+
+        # Cyclic rotation: slot[i] gets nurse from slot[(i - 1) % k] (for k=2, exact A <-> B swap)
+        k = len(slot_rows)
+        new_nurse_ids = [orig_nurse_ids[(i - 1) % k] for i in range(k)]
+
+        dept = db.get(Department, current_user.dept_id)
+        policy = load_dept_policy(dept)  # type: ignore[arg-type]
+        templates = load_shift_templates(db, current_user.dept_id)
+        nurses_dto = load_dept_nurses(db, current_user.dept_id)
+        nurse_map = {n.nurse_id: n for n in nurses_dto}
+        all_slots_dto = load_plan_slots_dto(db, plan.id)
+        unavails = load_unavailabilities(db, list(nurse_map.keys()), plan.start_date, plan.end_date)
+
+        before_audit = audit_schedule(nurses_dto, all_slots_dto, plan.start_date, plan.end_date, policy=policy, templates=templates, unavailabilities=unavails)
+
+        # Simulate cyclic swap in memory without touching any other nurse
+        swap_mapping = {slot_rows[i].id: new_nurse_ids[i] for i in range(k)}
+        sim_slots = [
+            SlotDTO(
+                nurse_id=swap_mapping.get(s.slot_id, s.nurse_id),  # type: ignore[arg-type]
+                shift_date=s.shift_date,
+                shift_code=s.shift_code,
+                slot_id=s.slot_id,
+                status=s.status,
+                is_locked=True if s.slot_id in swap_mapping else s.is_locked,
+                source_type="MUTUAL_SWAP" if s.slot_id in swap_mapping else s.source_type,
+            )
+            for s in all_slots_dto
+        ]
+
+        # Validate involved nurses & affected shift teams
+        hard_errors: list[str] = []
+        for nid in orig_nurse_ids:
+            n_slots = [s for s in sim_slots if s.nurse_id == nid and s.status == "ACTIVE"]
+            hard_errors.extend(check_nurse_window_constraints(nurse_map[nid], n_slots, policy, unavails))
+
+        affected_day_shifts = {(r.shift_date, r.shift_code) for r in slot_rows}
+        for sd, sc in affected_day_shifts:
+            team = [nurse_map[s.nurse_id] for s in sim_slots if s.shift_date == sd and s.shift_code == sc and s.nurse_id in nurse_map]
+            hard_errors.extend(check_shift_composition(sd, sc, team, templates))  # type: ignore[arg-type]
+
+        after_audit = audit_schedule(nurses_dto, sim_slots, plan.start_date, plan.end_date, policy=policy, templates=templates, unavailabilities=unavails)
+
+        preview_items = []
+        for i, r in enumerate(slot_rows):
+            old_n = nurse_map[orig_nurse_ids[i]]
+            new_n = nurse_map[new_nurse_ids[i]]
+            preview_items.append({
+                "slot_id": r.id,
+                "shift_date": r.shift_date.isoformat(),
+                "shift_code": r.shift_code,
+                "shift_name": SHIFT_CN.get(r.shift_code, r.shift_code),
+                "from_nurse_id": old_n.nurse_id,
+                "from_nurse_name": old_n.full_name,
+                "to_nurse_id": new_n.nurse_id,
+                "to_nurse_name": new_n.full_name,
+            })
+
+        if body.dry_run:
+            return {
+                "dry_run": True,
+                "can_execute": len(hard_errors) == 0,
+                "hard_errors": hard_errors,
+                "before_score": before_audit.humanity_score,
+                "after_score": after_audit.humanity_score,
+                "before_grade": before_audit.grade,
+                "after_grade": after_audit.grade,
+                "swap_preview": preview_items,
+            }
+
+        if hard_errors and not body.force:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"协议换班预检未通过（将产生临床安全冲突）：{'；'.join(hard_errors[:3])}",
+            )
+
+        # Atomic DB commit: update all selected slots in a single transaction + lock them
+        for i, r in enumerate(slot_rows):
+            r.nurse_id = new_nurse_ids[i]
+            r.source_type = "MUTUAL_SWAP"
+            r.is_locked = True
+            r.version += 1
+
+        db.flush()
+        refresh_plan_snapshot_hash(db, plan)
+        save_audit_report(db, plan, after_audit, triggered_by=current_user.id)
+
+        # Notify every participating nurse clearly (privacy-safe)
+        for i, r in enumerate(slot_rows):
+            incoming_n = nurse_map[new_nurse_ids[i]]
+            # Find which slot incoming_n gave up
+            gave_up = next(slot_rows[j] for j in range(k) if orig_nurse_ids[j] == incoming_n.nurse_id)
+            enqueue_notification(
+                db=db,
+                recipient_id=incoming_n.nurse_id,
+                event_type="MUTUAL_SWAP_CONFIRMED",
+                title=f"协议换班已生效：{r.shift_date} {SHIFT_CN.get(r.shift_code, r.shift_code)}",
+                payload={
+                    "message": (
+                        f"护士长已确认您的协议换班：您原 {gave_up.shift_date} {SHIFT_CN.get(gave_up.shift_code, '')} "
+                        f"已调整为 {r.shift_date} {SHIFT_CN.get(r.shift_code, '')}（已锁定，不影响其他同事）。"
+                    ),
+                    "remark": body.remark,
+                },
+            )
+
+        db.add(
+            ScheduleAuditLog(
+                dept_id=current_user.dept_id,
+                actor_id=current_user.id,
+                action="MUTUAL_SWAP",
+                target_type="schedule_plan",
+                target_id=plan.id,
+                detail={"remark": body.remark, "swaps": preview_items, "after_score": after_audit.humanity_score},
+            )
+        )
+        db.commit()
+
+        return {
+            "dry_run": False,
+            "ok": True,
+            "before_score": before_audit.humanity_score,
+            "after_score": after_audit.humanity_score,
+            "after_grade": after_audit.grade,
+            "swap_preview": preview_items,
+            "audit": serialize_audit_report(after_audit),
+        }
+
+
 @router.post("/plans/{plan_id}/audit")
 def run_plan_audit(
     plan_id: int,
@@ -529,18 +721,25 @@ def list_dept_swap_requests(
         slot = db.get(ScheduleSlot, r.target_slot_id)
         plan = plans_map.get(r.plan_id)
         is_stale = bool(plan and r.snapshot_hash and plan.dept_version_hash != r.snapshot_hash and r.status in ("CALCULATED", "NO_SOLUTION"))
+        applicant_name = users_map[r.applicant_id].full_name if r.applicant_id in users_map else ""
+        voice_text = (
+            build_privacy_safe_voice_prompt(applicant_name, slot.shift_date, slot.shift_code, r.urgency_level)
+            if slot
+            else f"{applicant_name}请假，请查收。"
+        )
         out.append(
             {
                 "id": r.id,
                 "plan_id": r.plan_id,
                 "applicant_id": r.applicant_id,
-                "applicant_name": users_map[r.applicant_id].full_name if r.applicant_id in users_map else "",
+                "applicant_name": applicant_name,
                 "target_slot_id": r.target_slot_id,
                 "target_date": slot.shift_date.isoformat() if slot else None,
                 "target_shift_code": slot.shift_code if slot else None,
                 "target_shift_name": SHIFT_CN.get(slot.shift_code, "") if slot else "",
                 "urgency_level": r.urgency_level,
                 "reason": r.reason,
+                "voice_text": voice_text,
                 "status": r.status,
                 "is_snapshot_stale": is_stale,
                 "candidate_plans": r.candidate_plans,
@@ -832,6 +1031,74 @@ def reject_swap_request(
         )
         db.commit()
         return {"ok": True, "status": req.status}
+
+
+@router.post("/swap-requests/{swap_id}/escalate-voice")
+def trigger_swap_voice_escalation(
+    swap_id: int,
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Trigger automated phone voice-call escalation (privacy-masked, no reason spoken)."""
+    req = db.get(SwapRequest, swap_id)
+    if req is None or req.dept_id != current_user.dept_id:
+        raise HTTPException(status_code=404, detail="请假申请不存在")
+    slot = db.get(ScheduleSlot, req.target_slot_id)
+    applicant = db.get(User, req.applicant_id)
+    if slot is None or applicant is None:
+        raise HTTPException(status_code=404, detail="关联班次或申请人不存在")
+
+    head_nurses = db.scalars(
+        select(User).where(User.dept_id == current_user.dept_id, User.role == "HEAD_NURSE", User.is_active == True)  # noqa: E712
+    ).all()
+    records = []
+    for hn in head_nurses:
+        rec = trigger_voice_call_escalation(
+            db=db,
+            head_nurse_id=hn.id,
+            head_nurse_phone=hn.phone,
+            swap_request_id=req.id,
+            applicant_name=applicant.full_name,
+            shift_date=slot.shift_date,
+            shift_code=slot.shift_code,
+            urgency_level=req.urgency_level,
+        )
+        records.append({"id": rec.id, "phone": hn.phone, "tts_script": rec.payload.get("tts_script")})
+    db.commit()
+    return {"ok": True, "escalated_calls": records}
+
+
+@router.get("/dispatch-logs")
+def list_multi_channel_dispatch_logs(
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """View multi-channel notification dispatches (WEBSOCKET / SMS / VOICE_CALL) for Head Nurse."""
+    dept_user_ids = list(db.scalars(select(User.id).where(User.dept_id == current_user.dept_id)).all())
+    users_map = {u.id: u for u in db.scalars(select(User).where(User.dept_id == current_user.dept_id)).all()}
+    rows = db.scalars(
+        select(OutboxNotification)
+        .where(
+            OutboxNotification.recipient_id.in_(dept_user_ids),
+            OutboxNotification.channel.in_(["WEBSOCKET", "SMS", "VOICE_CALL"]),
+        )
+        .order_by(OutboxNotification.created_at.desc())
+        .limit(40)
+    ).all()
+    return [
+        {
+            "id": r.id,
+            "recipient_name": users_map[r.recipient_id].full_name if r.recipient_id in users_map else "",
+            "recipient_phone": users_map[r.recipient_id].phone if r.recipient_id in users_map else None,
+            "channel": r.channel,
+            "event_type": r.event_type,
+            "title": r.title,
+            "payload": r.payload,
+            "delivery_status": r.delivery_status,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
 
 
 # ==================== 5. 护理部督导总览与审计日志（管理视角） ====================

@@ -209,11 +209,45 @@ export interface ManageSwapRequestItem {
   target_shift_name: string;
   urgency_level: string;
   reason: string;
+  voice_text?: string;
   status: string;
   is_snapshot_stale: boolean;
   candidate_plans: SwapCandidatePlan[];
   selected_plan_idx: number | null;
   review_comment: string | null;
+  created_at: string | null;
+}
+
+export interface MutualSwapDryRunResult {
+  dry_run: boolean;
+  can_execute?: boolean;
+  ok?: boolean;
+  hard_errors?: string[];
+  before_score: number;
+  after_score: number;
+  before_grade?: string;
+  after_grade: string;
+  swap_preview: {
+    slot_id: number;
+    shift_date: string;
+    shift_code: string;
+    shift_name: string;
+    from_nurse_id: number;
+    from_nurse_name: string;
+    to_nurse_id: number;
+    to_nurse_name: string;
+  }[];
+}
+
+export interface DispatchLogItem {
+  id: number;
+  recipient_name: string;
+  recipient_phone: string | null;
+  channel: 'WEBSOCKET' | 'SMS' | 'VOICE_CALL';
+  event_type: string;
+  title: string;
+  payload: Record<string, unknown>;
+  delivery_status: string;
   created_at: string | null;
 }
 

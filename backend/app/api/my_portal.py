@@ -35,7 +35,7 @@ from app.services.engine_adapter import (
     load_unavailabilities,
     serialize_swap_plan,
 )
-from app.services.notification_hub import enqueue_notification
+from app.services.notification_hub import enqueue_head_nurse_leave_alerts, enqueue_notification
 
 router = APIRouter(prefix="/api/v1/my", tags=["普通护士端（仅本人数据）"])
 
@@ -261,26 +261,21 @@ def submit_emergency_swap_request(
     db.add(req)
     db.flush()
 
-    # Notify Head Nurses in the same department immediately
+    # Notify Head Nurses in the same department immediately via privacy-safe WebSocket voice + SMS
     head_nurses = db.scalars(
         select(User).where(User.dept_id == current_user.dept_id, User.role == "HEAD_NURSE", User.is_active == True)  # noqa: E712
     ).all()
-    sname = SHIFT_META.get(slot.shift_code, (slot.shift_code, ""))[0]
     for hn in head_nurses:
-        enqueue_notification(
+        enqueue_head_nurse_leave_alerts(
             db=db,
-            recipient_id=hn.id,
-            event_type="SWAP_REQUESTED",
-            title=f"{'【紧急】' if urgency == 'URGENT' else ''}临时请假申请：{current_user.full_name} ({slot.shift_date} {sname})",
-            payload={
-                "swap_request_id": req.id,
-                "applicant_name": current_user.full_name,
-                "shift_date": slot.shift_date.isoformat(),
-                "shift_code": slot.shift_code,
-                "urgency_level": urgency,
-                "reason": req.reason,
-                "candidate_count": len(serialized_plans),
-            },
+            head_nurse_id=hn.id,
+            head_nurse_phone=hn.phone,
+            dept_name=dept.name if dept else "病区",
+            swap_request_id=req.id,
+            applicant_name=current_user.full_name,
+            shift_date=slot.shift_date,
+            shift_code=slot.shift_code,
+            urgency_level=urgency,
         )
 
     db.commit()
