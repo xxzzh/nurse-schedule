@@ -283,5 +283,15 @@ def test_privacy_safe_voice_sms_and_atomic_mutual_swap(client: TestClient):
     assert rec.status_code == 200, rec.text
     assert len(rec.json()["recommendations"]) >= 1
 
+    # 4. Test bulletin-board Excel export (Head Nurse allowed -> valid .xlsx; Ordinary Nurse -> 403)
+    nurse_hdr = login_token(client, "N009", "nurse123")
+    assert client.get(f"/api/v1/manage/plans/{plan_id}/export-excel", headers=nurse_hdr).status_code == 403
+
+    xlsx_resp = client.get(f"/api/v1/manage/plans/{plan_id}/export-excel", headers=hn_hdr)
+    assert xlsx_resp.status_code == 200
+    assert xlsx_resp.headers["content-type"].startswith("application/vnd.openxmlformats-officedocument")
+    assert xlsx_resp.content[:2] == b"PK"  # Valid ZIP/XLSX binary signature
+
+
 
 

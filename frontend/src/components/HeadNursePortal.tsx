@@ -6,6 +6,7 @@ import {
   CalendarDays,
   CheckCircle2,
   ClipboardCheck,
+  Download,
   Edit3,
   HeartHandshake,
   Lock,
@@ -19,7 +20,7 @@ import {
   Users,
   Volume2,
 } from 'lucide-react';
-import { apiFetch } from '../api';
+import { apiDownloadFile, apiFetch } from '../api';
 import {
   AuditReport,
   DispatchLogItem,
@@ -520,6 +521,22 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
               )}
               <button className="btn" onClick={handleRunAudit} disabled={loading || !selectedPlanId}>
                 <HeartHandshake size={15} /> 执行有效性+人性化审查
+              </button>
+              <button
+                className="btn"
+                disabled={loading || !selectedPlanId}
+                onClick={async () => {
+                  if (!selectedPlanId || !planDetail) return;
+                  try {
+                    const fname = `${planDetail.plan.plan_name}_${planDetail.plan.start_date}.xlsx`;
+                    await apiDownloadFile(`/api/v1/manage/plans/${selectedPlanId}/export-excel`, fname);
+                    onToast('已导出 A4 横向上墙 Excel 排班表（含双维审查与逐人关怀表）！');
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : '导出失败');
+                  }
+                }}
+              >
+                <Download size={15} /> 导出上墙 Excel
               </button>
               {!isReadOnlyDirector && planDetail && planDetail.plan.status !== 'PUBLISHED' && (
                 <button className="btn btn-primary" onClick={handlePublishPlan} disabled={loading}>

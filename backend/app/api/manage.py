@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -50,6 +52,7 @@ from app.services.engine_adapter import (
     serialize_audit_report,
     serialize_swap_plan,
 )
+from app.services.excel_exporter import build_schedule_excel_bytes
 from app.services.notification_hub import (
     build_privacy_safe_voice_prompt,
     enqueue_notification,
@@ -866,6 +869,67 @@ def run_plan_audit(
     save_audit_report(db, plan, report, triggered_by=current_user.id)
     db.commit()
     return serialize_audit_report(report)
+
+
+@router.get("/plans/{plan_id}/export-excel")
+def export_plan_excel(
+    plan_id: int,
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Export print-ready A4 landscape bulletin-board Excel (.xlsx) with schedule matrix & humanity audit sheet."""
+    plan = db.get(SchedulePlan, plan_id)
+    if plan is None or plan.dept_id != current_user.dept_id:
+        raise HTTPException(status_code=404, detail="排班计划不存在")
+
+    dept = db.get(Department, current_user.dept_id)
+    policy = load_dept_policy(dept)  # type: ignore[arg-type]
+    templates = load_shift_templates(db, current_user.dept_id)
+    nurses_dto = load_dept_nurses(db, current_user.dept_id)
+    unavails = load_unavailabilities(db, [n.nurse_id for n in nurses_dto], plan.start_date, plan.end_date)
+
+    # Load both ACTIVE and REST_APPROVED slots for bulletin-board clarity
+    slot_rows = db.scalars(
+        select(ScheduleSlot)
+        .where(ScheduleSlot.plan_id == plan.id, ScheduleSlot.status.in_(["ACTIVE", "REST_APPROVED"]))
+        .order_by(ScheduleSlot.shift_date.asc(), ScheduleSlot.nurse_id.asc())
+    ).all()
+    all_slots = [
+        SlotDTO(
+            nurse_id=r.nurse_id,
+            shift_date=r.shift_date,
+            shift_code=r.shift_code,  # type: ignore[arg-type]
+            slot_id=r.id,
+            status=r.status,
+            is_locked=r.is_locked,
+            source_type=r.source_type,
+        )
+        for r in slot_rows
+    ]
+    active_slots = [s for s in all_slots if s.status == "ACTIVE"]
+    report = audit_schedule(nurses_dto, active_slots, plan.start_date, plan.end_date, policy=policy, templates=templates, unavailabilities=unavails)
+
+    xlsx_bytes = build_schedule_excel_bytes(
+        dept_name=dept.name if dept else "病区",
+        plan_name=plan.plan_name,
+        start_date=plan.start_date,
+        end_date=plan.end_date,
+        plan_status=plan.status,
+        nurses=nurses_dto,
+        slots=all_slots,
+        policy=policy,
+        audit_report=report,
+    )
+
+    filename = f"{dept.name if dept else '病区'}_排班表_{plan.start_date.isoformat()}_{plan.end_date.isoformat()}.xlsx"
+    encoded_name = quote(filename)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"schedule_{plan.id}.xlsx\"; filename*=UTF-8''{encoded_name}",
+        },
+    )
 
 
 @router.post("/plans/{plan_id}/publish")

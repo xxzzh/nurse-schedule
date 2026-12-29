@@ -49,6 +49,27 @@ export async function apiFetch<T>(
   return res.json() as Promise<T>;
 }
 
+export async function apiDownloadFile(path: string, fallbackFilename: string): Promise<void> {
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const res = await fetch(path, { headers });
+  if (!res.ok) {
+    throw new Error(`导出失败 (${res.status})`);
+  }
+  const blob = await res.blob();
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fallbackFilename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.URL.revokeObjectURL(url);
+}
+
 export function connectNotificationWS(
   token: string,
   onMessage: (data: { title: string; event_type: string; payload: Record<string, unknown> }) => void,

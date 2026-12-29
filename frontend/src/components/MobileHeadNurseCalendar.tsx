@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ClipboardCheck,
+  Download,
   Edit3,
   HeartHandshake,
   Lock,
@@ -16,7 +17,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../api';
+import { apiDownloadFile, apiFetch } from '../api';
 import {
   AuditReport,
   GovernanceOverview,
@@ -483,6 +484,24 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
         <button className="m-dock-btn" onClick={() => setDrawer('governance')}>
           <BarChart3 size={15} />
           <span>督导日志</span>
+        </button>
+        <button
+          className="m-dock-btn"
+          onClick={async () => {
+            if (!planDetail) return;
+            try {
+              await apiDownloadFile(
+                `/api/v1/manage/plans/${planDetail.plan.id}/export-excel`,
+                `${planDetail.plan.plan_name}_${planDetail.plan.start_date}.xlsx`,
+              );
+              onToast('已导出上墙 Excel 排班表！');
+            } catch (err) {
+              onToast(err instanceof Error ? err.message : '导出失败');
+            }
+          }}
+        >
+          <Download size={15} />
+          <span>导出Excel</span>
         </button>
       </div>
 
