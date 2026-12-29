@@ -34,6 +34,7 @@ import {
   UserSafeInfo,
 } from '../types';
 import { speakPrivacySafeAlert } from '../utils/voiceAlert';
+import { CalendarRangePicker } from './CalendarRangePicker';
 
 interface Props {
   user: UserSafeInfo;
@@ -95,7 +96,7 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const [genForm, setGenForm] = useState(() => {
     const start = new Date();
     const end = new Date();
-    end.setDate(start.getDate() + 13);
+    end.setDate(start.getDate() + 15); // Default 16 days = 4 exact "上2休2" cycles!
     const fmt = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     return { plan_name: '心内科一病区 智能排班新周期', start_date: fmt(start), end_date: fmt(end) };
   });
@@ -1237,15 +1238,13 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                 <label>排班表名称</label>
                 <input className="input" value={genForm.plan_name} onChange={(e) => setGenForm({ ...genForm, plan_name: e.target.value })} required />
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                <div className="form-group">
-                  <label>开始日期</label>
-                  <input className="input" type="date" value={genForm.start_date} onChange={(e) => setGenForm({ ...genForm, start_date: e.target.value })} required />
-                </div>
-                <div className="form-group">
-                  <label>结束日期（建议 14 天或 28 天）</label>
-                  <input className="input" type="date" value={genForm.end_date} onChange={(e) => setGenForm({ ...genForm, end_date: e.target.value })} required />
-                </div>
+              <div className="form-group">
+                <label>在日历上点选排班起止日期（先点开始日，再点结束日，或点上方快捷周期）</label>
+                <CalendarRangePicker
+                  startDate={genForm.start_date}
+                  endDate={genForm.end_date}
+                  onChange={(s, e) => setGenForm((prev) => ({ ...prev, start_date: s, end_date: e }))}
+                />
               </div>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
                 <button type="button" className="btn" onClick={() => setShowGenModal(false)}>取消</button>

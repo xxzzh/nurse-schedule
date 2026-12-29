@@ -30,6 +30,7 @@ import {
   UserSafeInfo,
 } from '../types';
 import { speakPrivacySafeAlert } from '../utils/voiceAlert';
+import { CalendarRangePicker } from './CalendarRangePicker';
 
 interface Props {
   user: UserSafeInfo;
@@ -90,6 +91,12 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
   const [editSlot, setEditSlot] = useState<PlanSlotManage | null>(null);
   const [slotNurseId, setSlotNurseId] = useState<number>(0);
   const [slotLocked, setSlotLocked] = useState<boolean>(false);
+  const [genStart, setGenStart] = useState<string>(() => fmtDate(new Date()));
+  const [genEnd, setGenEnd] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 15);
+    return fmtDate(d);
+  });
 
   const loadAll = useCallback(async () => {
     try {
@@ -182,15 +189,12 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
   const handleQuickGenerate = async () => {
     setBusy(true);
     try {
-      const start = new Date();
-      const end = new Date();
-      end.setDate(start.getDate() + 13);
       const res = await apiFetch<{ message: string; audit: AuditReport }>('/api/v1/manage/plans/generate', {
         method: 'POST',
         body: JSON.stringify({
-          plan_name: `App端智能排班 (${fmtDate(start).slice(5)}~${fmtDate(end).slice(5)})`,
-          start_date: fmtDate(start),
-          end_date: fmtDate(end),
+          plan_name: `App端智能排班 (${genStart.slice(5)}~${genEnd.slice(5)})`,
+          start_date: genStart,
+          end_date: genEnd,
           max_time_seconds: 5.0,
         }),
       });
@@ -725,16 +729,22 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
       {/* ==================== DRAWER: QUICK GENERATE ==================== */}
       {drawer === 'generate' && (
         <div className="m-sheet-backdrop" onClick={() => setDrawer('none')}>
-          <div className="m-sheet" onClick={(e) => e.stopPropagation()}>
+          <div className="m-sheet m-sheet-tall" onClick={(e) => e.stopPropagation()}>
             <div className="m-sheet-header">
-              <strong>OR-Tools 一键智能排班</strong>
+              <strong>OR-Tools 一键智能排班（日历点选周期）</strong>
               <button className="m-icon-btn" onClick={() => setDrawer('none')}><X size={16} /></button>
             </div>
-            <p style={{ fontSize: 12, color: '#475569', marginTop: 0 }}>
-              立即按当前 18 名护士最新标记的年龄、办事能力强度、孕期/哺乳期/高龄保护及“上2休2”规则，重新求解未来 14 天排班并自动执行双维审查。
-            </p>
+            <CalendarRangePicker
+              compact
+              startDate={genStart}
+              endDate={genEnd}
+              onChange={(s, e) => {
+                setGenStart(s);
+                setGenEnd(e);
+              }}
+            />
             <button className="btn btn-primary" style={{ width: '100%', justifyContent: 'center' }} disabled={busy} onClick={handleQuickGenerate}>
-              <Sparkles size={15} /> {busy ? 'CP-SAT 求解中...' : '立即生成 14 天新排班'}
+              <Sparkles size={15} /> {busy ? 'CP-SAT 求解中...' : `开始智能排班 (${genStart.slice(5)}~${genEnd.slice(5)})`}
             </button>
           </div>
         </div>
