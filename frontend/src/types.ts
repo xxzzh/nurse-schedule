@@ -216,3 +216,30 @@ export interface ManageSwapRequestItem {
   review_comment: string | null;
   created_at: string | null;
 }
+
+export interface GovernanceOverview {
+  dept_name: string;
+  total_nurses: number;
+  senior_n2_plus_count: number;
+  mentor_count: number;
+  float_pool_count: number;
+  special_care_summary: {
+    pregnant: number;
+    lactating: number;
+    no_night_shift: number;
+    recovery: number;
+    senior_age: number;
+  };
+  level_distribution: Record<string, number>;
+  age_distribution: Record<string, number>;
+  audit_logs: {
+    id: number;
+    actor_name: string;
+    action: string;
+    target_type: string;
+    target_id: number | null;
+    detail: Record<string, unknown>;
+    created_at: string | null;
+  }[];
+}
+

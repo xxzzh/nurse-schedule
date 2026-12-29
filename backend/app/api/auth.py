@@ -44,12 +44,19 @@ def get_me(current_user: User = Depends(get_current_user), db: Session = Depends
 
 @router.get("/demo-accounts")
 def list_demo_accounts(db: Session = Depends(get_db)) -> list[dict]:
-    """Quick demo login hints (strictly public basic info: employee_no, name, role — NO sensitive ratings)."""
+    """
+    Return all demo accounts (1 Head Nurse + 1 Nursing Director + all 18 Nurses)
+    strictly exposing ONLY public login identifiers (NO private ratings, age, or notes).
+    """
     users = db.scalars(
-        select(User).where(User.employee_no.in_(["HN001", "DIR001", "N009", "N002", "N010", "N012", "N018"]))
-        .order_by(User.role.asc(), User.employee_no.asc())
+        select(User)
+        .where(User.is_active == True)  # noqa: E712
+        .order_by(User.employee_no.asc())
     ).all()
-    role_labels = {"HEAD_NURSE": "护士长（核心管理）", "DIRECTOR": "护理部领导", "NURSE": "普通护士"}
+    role_priority = {"HEAD_NURSE": 0, "DIRECTOR": 1, "NURSE": 2}
+    role_labels = {"HEAD_NURSE": "护士长（一线排班与审批）", "DIRECTOR": "护理部领导（督导管理视角）", "NURSE": "普通护士（个人端）"}
+
+    ordered = sorted(users, key=lambda u: (role_priority.get(u.role, 9), u.employee_no))
     return [
         {
             "employee_no": u.employee_no,
@@ -58,5 +65,5 @@ def list_demo_accounts(db: Session = Depends(get_db)) -> list[dict]:
             "role_label": role_labels.get(u.role, u.role),
             "default_password": "admin123" if u.role != "NURSE" else "nurse123",
         }
-        for u in users
+        for u in ordered
     ]

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
   CalendarDays,
   CheckCircle2,
   ClipboardCheck,
@@ -18,6 +19,7 @@ import {
 import { apiFetch } from '../api';
 import {
   AuditReport,
+  GovernanceOverview,
   ManageSwapRequestItem,
   NurseProfileManageItem,
   PlanDetailResponse,
@@ -56,13 +58,16 @@ function getWeekdayLabel(iso: string): { label: string; isWeekend: boolean } {
 
 export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const isReadOnlyDirector = user.role === 'DIRECTOR';
-  const [activeTab, setActiveTab] = useState<'matrix' | 'audit' | 'swaps' | 'nurses'>('matrix');
+  const [activeTab, setActiveTab] = useState<'matrix' | 'audit' | 'swaps' | 'nurses' | 'governance'>(
+    isReadOnlyDirector ? 'governance' : 'matrix',
+  );
 
   const [nurses, setNurses] = useState<NurseProfileManageItem[]>([]);
   const [plans, setPlans] = useState<SchedulePlanSummary[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState<number | null>(null);
   const [planDetail, setPlanDetail] = useState<PlanDetailResponse | null>(null);
   const [swaps, setSwaps] = useState<ManageSwapRequestItem[]>([]);
+  const [governance, setGovernance] = useState<GovernanceOverview | null>(null);
   const [loading, setLoading] = useState(false);
 
   // Selected candidate plan index per swap request
@@ -87,14 +92,16 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const loadCore = useCallback(async () => {
     setLoading(true);
     try {
-      const [ns, ps, sw] = await Promise.all([
+      const [ns, ps, sw, gov] = await Promise.all([
         apiFetch<NurseProfileManageItem[]>('/api/v1/manage/nurses'),
         apiFetch<SchedulePlanSummary[]>('/api/v1/manage/plans'),
         apiFetch<ManageSwapRequestItem[]>('/api/v1/manage/swap-requests'),
+        apiFetch<GovernanceOverview>('/api/v1/manage/governance'),
       ]);
       setNurses(ns);
       setPlans(ps);
       setSwaps(sw);
+      setGovernance(gov);
       setSelectedPlanId((prev) => {
         if (prev && ps.some((p) => p.id === prev)) return prev;
         return ps.length > 0 ? ps[0].id : null;
@@ -306,6 +313,13 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
 
   return (
     <div>
+      {isReadOnlyDirector && (
+        <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', color: '#1e40af', padding: '10px 16px', borderRadius: 10, marginBottom: 16, fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+          <span>
+            <strong>护理部领导督导视角（只读宏观管理）</strong>：您可全面审阅病区梯队结构、排班有效性+人性化体检报告、特殊人群关怀达标情况及全链路操作审计日志；一线排班微调与审批权限归属病区护士长。
+          </span>
+        </div>
+      )}
       {/* Top KPI Summary */}
       <div className="stats-grid">
         <div className="stat-card">
@@ -348,6 +362,9 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
         </button>
         <button className={`tab-btn ${activeTab === 'nurses' ? 'active' : ''}`} onClick={() => setActiveTab('nurses')}>
           <Users size={16} /> 护士档案与年龄/能力标记
+        </button>
+        <button className={`tab-btn ${activeTab === 'governance' ? 'active' : ''}`} onClick={() => setActiveTab('governance')}>
+          <BarChart3 size={16} /> 护理部督导与审计日志
         </button>
       </div>
 
@@ -781,6 +798,80 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 5: DIRECTOR GOVERNANCE & AUDIT LOG ==================== */}
+      {activeTab === 'governance' && governance && (
+        <div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 16, marginBottom: 18 }}>
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ marginTop: 0, fontSize: 15 }}>护理层级梯队结构（共 {governance.total_nurses} 人）</h3>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {Object.entries(governance.level_distribution).map(([lvl, cnt]) => (
+                  <div key={lvl} style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <span className="tag tag-float" style={{ width: 42, textAlign: 'center' }}>{lvl}</span>
+                    <div className="progress-track" style={{ flex: 1 }}>
+                      <div className="progress-fill" style={{ width: `${Math.round((cnt / Math.max(1, governance.total_nurses)) * 100)}%` }} />
+                    </div>
+                    <strong style={{ width: 46, textAlign: 'right' }}>{cnt} 人</strong>
+                  </div>
+                ))}
+              </div>
+              <div style={{ marginTop: 12, fontSize: 12, color: '#64748b' }}>
+                N2+核心骨干：{governance.senior_n2_plus_count} 人 · 带教老师：{governance.mentor_count} 人 · 机动备班池：{governance.float_pool_count} 人
+              </div>
+            </div>
+
+            <div className="card" style={{ marginBottom: 0 }}>
+              <h3 style={{ marginTop: 0, fontSize: 15 }}>年龄结构与人文保护人群监控</h3>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 12 }}>
+                {Object.entries(governance.age_distribution).map(([grp, cnt]) => (
+                  <div key={grp} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 13 }}>
+                    <span>{grp}</span>
+                    <strong>{cnt} 人</strong>
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, paddingTop: 10, borderTop: '1px solid #e2e8f0' }}>
+                <span className="tag tag-care">孕期硬保护：{governance.special_care_summary.pregnant}人</span>
+                <span className="tag tag-care">哺乳期免大夜：{governance.special_care_summary.lactating}人</span>
+                <span className="tag tag-care">康复低负荷：{governance.special_care_summary.recovery}人</span>
+                <span className="tag tag-senior">高龄关怀(45+)：{governance.special_care_summary.senior_age}人</span>
+                <span className="tag tag-senior">特批免大夜：{governance.special_care_summary.no_night_shift}人</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="card">
+            <div className="card-header">
+              <h2 className="card-title"><BarChart3 size={18} color="#0f766e" /> 全链路排班与调班审计日志</h2>
+            </div>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>操作人</th>
+                    <th>动作类型</th>
+                    <th>目标对象</th>
+                    <th>关键变更明细</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {governance.audit_logs.map((lg) => (
+                    <tr key={lg.id}>
+                      <td style={{ fontSize: 12, color: '#64748b', whiteSpace: 'nowrap' }}>{lg.created_at?.replace('T', ' ').slice(0, 19)}</td>
+                      <td style={{ fontWeight: 700 }}>{lg.actor_name}</td>
+                      <td><span className="tag tag-float">{lg.action}</span></td>
+                      <td>{lg.target_type} #{lg.target_id ?? '-'}</td>
+                      <td style={{ fontSize: 12, color: '#334155' }}>{JSON.stringify(lg.detail)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}

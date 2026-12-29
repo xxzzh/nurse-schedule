@@ -832,3 +832,64 @@ def reject_swap_request(
         )
         db.commit()
         return {"ok": True, "status": req.status}
+
+
+# ==================== 5. 护理部督导总览与审计日志（管理视角） ====================
+@router.get("/governance")
+def get_governance_overview(
+    current_user: User = Depends(require_roles("HEAD_NURSE", "DIRECTOR")),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Executive / Nursing Director governance dashboard: staffing safety, care compliance, audit trail."""
+    dept = db.get(Department, current_user.dept_id)
+    policy = load_dept_policy(dept)  # type: ignore[arg-type]
+    nurses = load_dept_nurses(db, current_user.dept_id)
+
+    level_dist: dict[str, int] = {"N0": 0, "N1": 0, "N2": 0, "N3": 0, "N4": 0}
+    age_dist = {"22-29岁(青年)": 0, "30-44岁(中坚)": 0, "45岁+(高龄保护)": 0}
+    for n in nurses:
+        level_dist[n.nursing_level] = level_dist.get(n.nursing_level, 0) + 1
+        if n.age >= policy.senior_age_threshold:
+            age_dist["45岁+(高龄保护)"] += 1
+        elif n.age >= 30:
+            age_dist["30-44岁(中坚)"] += 1
+        else:
+            age_dist["22-29岁(青年)"] += 1
+
+    logs = db.scalars(
+        select(ScheduleAuditLog)
+        .where(ScheduleAuditLog.dept_id == current_user.dept_id)
+        .order_by(ScheduleAuditLog.created_at.desc())
+        .limit(30)
+    ).all()
+    users_map = {u.id: u.full_name for u in db.scalars(select(User).where(User.dept_id == current_user.dept_id)).all()}
+
+    return {
+        "dept_name": dept.name if dept else "",
+        "total_nurses": len(nurses),
+        "senior_n2_plus_count": sum(1 for n in nurses if n.is_senior_level),
+        "mentor_count": sum(1 for n in nurses if n.can_mentor),
+        "float_pool_count": sum(1 for n in nurses if n.is_float_pool),
+        "special_care_summary": {
+            "pregnant": sum(1 for n in nurses if n.is_pregnant),
+            "lactating": sum(1 for n in nurses if n.is_lactating),
+            "no_night_shift": sum(1 for n in nurses if n.no_night_shift),
+            "recovery": sum(1 for n in nurses if n.is_recovery),
+            "senior_age": age_dist["45岁+(高龄保护)"],
+        },
+        "level_distribution": level_dist,
+        "age_distribution": age_dist,
+        "audit_logs": [
+            {
+                "id": lg.id,
+                "actor_name": users_map.get(lg.actor_id, f"ID:{lg.actor_id}"),
+                "action": lg.action,
+                "target_type": lg.target_type,
+                "target_id": lg.target_id,
+                "detail": lg.detail,
+                "created_at": lg.created_at.isoformat() if lg.created_at else None,
+            }
+            for lg in logs
+        ],
+    }
+

@@ -38,16 +38,19 @@ export const LoginView: React.FC<Props> = ({ onLoginSuccess }) => {
     }
   };
 
+  const managers = demos.filter((d) => d.role !== 'NURSE');
+  const nurses = demos.filter((d) => d.role === 'NURSE');
+
   return (
     <div className="login-page">
-      <div className="login-grid">
+      <div className="login-grid" style={{ maxWidth: 1080 }}>
         <div className="card" style={{ marginBottom: 0 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: '#0f766e', marginBottom: 8 }}>
             <Stethoscope size={28} />
             <h1 style={{ margin: 0, fontSize: 22 }}>护士智能排班与应急调班系统</h1>
           </div>
           <p style={{ color: '#64748b', fontSize: 13, marginTop: 0, marginBottom: 20 }}>
-            基于 Google OR-Tools CP-SAT · 三班倒(8h×3) · 上2休2 · 有效性+人性化双维审查 · 双角色严格权限隔离
+            基于 Google OR-Tools CP-SAT · 三班倒(8h×3) · 上2休2 · 有效性+人性化双维审查 · 三视角权限隔离
           </p>
 
           <form onSubmit={handleSubmit}>
@@ -57,7 +60,7 @@ export const LoginView: React.FC<Props> = ({ onLoginSuccess }) => {
                 className="input"
                 value={employeeNo}
                 onChange={(e) => setEmployeeNo(e.target.value)}
-                placeholder="例如 HN001 或 N009"
+                placeholder="例如 HN001、DIR001 或 N001~N018"
                 required
               />
             </div>
@@ -82,40 +85,76 @@ export const LoginView: React.FC<Props> = ({ onLoginSuccess }) => {
             </button>
           </form>
 
-          <div style={{ marginTop: 18, padding: '10px 12px', borderRadius: 8, background: '#f8fafc', fontSize: 12, color: '#64748b', display: 'flex', gap: 8 }}>
+          <div style={{ marginTop: 18, padding: '12px 14px', borderRadius: 8, background: '#f8fafc', fontSize: 12, color: '#475569', display: 'flex', gap: 8 }}>
             <ShieldCheck size={16} style={{ flexShrink: 0, color: '#0f766e', marginTop: 2 }} />
-            <span>
-              <strong>权限隔离说明：</strong>普通护士端仅可见本人排班、本人工时账本与请假进度，无法查看他人能力打分与私密档案；护士长端拥有全科排班、画像标记、深度审查与应急审批权限。
-            </span>
+            <div>
+              <strong>三大角色视角说明：</strong>
+              <ul style={{ margin: '6px 0 0', paddingLeft: 16 }}>
+                <li><strong>护士长视角（HN001）</strong>：全科 18 人排班大盘、年龄/能力画像标记、有效性+人性化审查、突发请假 Top-3 方案审批。</li>
+                <li><strong>管理督导视角（DIR001）</strong>：护理部宏观看板、全科梯队与人文保护合规督导、全链路排班操作审计日志（只读防越权篡改）。</li>
+                <li><strong>普通护士视角（N001~N018）</strong>：严格隐私隔离，仅可见本人排班日历、工时账本与班前临时请假/调班进度。</li>
+              </ul>
+            </div>
           </div>
         </div>
 
         <div className="card" style={{ marginBottom: 0 }}>
-          <h3 style={{ marginTop: 0, marginBottom: 6, fontSize: 16 }}>一键切换体验角色（心内科一病区·18人模拟）</h3>
-          <p style={{ marginTop: 0, marginBottom: 14, fontSize: 12, color: '#64748b' }}>
-            点击下方任意账号自动填入工号与默认密码，可分别体验“护士长工作台”与“普通护士端”：
+          <h3 style={{ marginTop: 0, marginBottom: 6, fontSize: 16 }}>
+            一键切换角色（心内科一病区：2 管理 + {nurses.length} 护士 = 共 {demos.length} 人）
+          </h3>
+          <p style={{ marginTop: 0, marginBottom: 12, fontSize: 12, color: '#64748b' }}>
+            点击下方任意账号自动填入工号与默认密码（管理端密码 <code>admin123</code>，护士端密码 <code>nurse123</code>）：
           </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {demos.map((d) => (
+
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#0f766e', marginBottom: 6 }}>一、护士长 & 护理部管理视角</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 14 }}>
+            {managers.map((d) => (
               <button
                 key={d.employee_no}
                 type="button"
                 className="btn"
-                style={{ justifyContent: 'space-between', padding: '10px 12px', textAlign: 'left' }}
+                style={{
+                  justifyContent: 'space-between',
+                  padding: '9px 11px',
+                  textAlign: 'left',
+                  borderColor: employeeNo === d.employee_no ? '#0f766e' : undefined,
+                  background: employeeNo === d.employee_no ? '#f0fdfa' : undefined,
+                }}
                 onClick={() => {
                   setEmployeeNo(d.employee_no);
                   setPassword(d.default_password);
                 }}
               >
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: 14 }}>
-                    {d.full_name} <span style={{ color: '#64748b', fontWeight: 500 }}>({d.employee_no})</span>
-                  </div>
-                  <div style={{ fontSize: 12, color: '#64748b' }}>默认密码：{d.default_password}</div>
+                  <div style={{ fontWeight: 700, fontSize: 13 }}>{d.full_name} ({d.employee_no})</div>
+                  <div style={{ fontSize: 11, color: '#64748b' }}>{d.role_label}</div>
                 </div>
-                <span className={`tag ${d.role === 'HEAD_NURSE' ? 'tag-ok' : d.role === 'DIRECTOR' ? 'tag-float' : ''}`}>
-                  {d.role_label}
-                </span>
+              </button>
+            ))}
+          </div>
+
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+            二、全部 {nurses.length} 名在册普通护士视角（密码均为 nurse123）
+          </div>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6, maxHeight: 330, overflowY: 'auto', paddingRight: 4 }}>
+            {nurses.map((d) => (
+              <button
+                key={d.employee_no}
+                type="button"
+                className="btn btn-sm"
+                style={{
+                  justifyContent: 'space-between',
+                  padding: '7px 9px',
+                  borderColor: employeeNo === d.employee_no ? '#0f766e' : undefined,
+                  background: employeeNo === d.employee_no ? '#f0fdfa' : undefined,
+                }}
+                onClick={() => {
+                  setEmployeeNo(d.employee_no);
+                  setPassword(d.default_password);
+                }}
+              >
+                <span style={{ fontWeight: 700 }}>{d.full_name}</span>
+                <span style={{ fontSize: 11, color: '#64748b' }}>{d.employee_no}</span>
               </button>
             ))}
           </div>
