@@ -90,6 +90,7 @@ export const App: React.FC = () => {
           initialUser={user}
           onUserChanged={(u) => setUser(u)}
           onExitToPC={() => setViewMode('pc')}
+          onLogout={handleLogout}
           onToast={showToast}
           wsTick={wsTick}
         />

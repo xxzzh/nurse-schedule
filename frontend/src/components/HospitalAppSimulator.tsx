@@ -11,11 +11,13 @@ import {
   FileText,
   Home,
   LayoutGrid,
+  LogOut,
   Monitor,
   ShieldCheck,
   Smartphone,
   Stethoscope,
   User as UserIcon,
+  Users,
   Wifi,
 } from 'lucide-react';
 import { apiFetch, setToken } from '../api';
@@ -27,6 +29,7 @@ interface Props {
   initialUser: UserSafeInfo | null;
   onUserChanged: (user: UserSafeInfo, token: string) => void;
   onExitToPC: () => void;
+  onLogout: () => void;
   onToast: (msg: string) => void;
   wsTick: number;
 }
@@ -45,12 +48,13 @@ export const HospitalAppSimulator: React.FC<Props> = ({
   initialUser,
   onUserChanged,
   onExitToPC,
+  onLogout,
   onToast,
   wsTick,
 }) => {
   const [demos, setDemos] = useState<DemoAccount[]>([]);
   const [activeUser, setActiveUser] = useState<UserSafeInfo | null>(initialUser);
-  const [screen, setScreen] = useState<'home' | 'schedule'>('home');
+  const [screen, setScreen] = useState<'home' | 'schedule' | 'profile'>('home');
   const [pendingBadge, setPendingBadge] = useState<number>(0);
   const [ssoLogs, setSsoLogs] = useState<string[]>([]);
   const [switching, setSwitching] = useState(false);
@@ -164,9 +168,15 @@ export const HospitalAppSimulator: React.FC<Props> = ({
                           : '临床护士'}
                     </span>
                   </div>
-                  <div style={{ fontSize: 12, opacity: 0.9, marginTop: 8, display: 'flex', justifyContent: 'space-between' }}>
-                    <span>当前病区：{activeUser?.dept_name || '心内科一病区'}</span>
-                    <span>工号：{activeUser?.employee_no || '--'}</span>
+                  <div style={{ fontSize: 12, opacity: 0.9, marginTop: 8, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span>{activeUser?.dept_name || '心内科一病区'} · {activeUser?.employee_no || '--'}</span>
+                    <button
+                      type="button"
+                      onClick={() => setScreen('profile')}
+                      style={{ border: '1px solid rgba(255,255,255,0.45)', background: 'rgba(255,255,255,0.16)', color: '#fff', borderRadius: 999, padding: '2px 9px', fontSize: 11, fontWeight: 600 }}
+                    >
+                      切换账号 ▸
+                    </button>
                   </div>
                 </div>
 
@@ -231,7 +241,7 @@ export const HospitalAppSimulator: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
-            ) : (
+            ) : screen === 'schedule' ? (
               <div className="embedded-module-shell">
                 {/* Native-feel WebView Header */}
                 <div className="m-nav-header">
@@ -246,7 +256,14 @@ export const HospitalAppSimulator: React.FC<Props> = ({
                       {activeUser?.full_name} · {activeUser?.dept_name}
                     </div>
                   </div>
-                  <span className="tag tag-ok" style={{ margin: 0, fontSize: 10 }}>SSO免登</span>
+                  <button
+                    type="button"
+                    className="tag tag-ok"
+                    style={{ margin: 0, fontSize: 10, border: 'none', cursor: 'pointer' }}
+                    onClick={() => setScreen('profile')}
+                  >
+                    切账号
+                  </button>
                 </div>
 
                 {/* Actual Embedded Calendar Module */}
@@ -257,6 +274,94 @@ export const HospitalAppSimulator: React.FC<Props> = ({
                     <MobileHeadNurseCalendar key={activeUser.id} user={activeUser} onToast={onToast} wsTick={wsTick} />
                   )
                 )}
+              </div>
+            ) : (
+              /* Native Mobile Profile / Switch Account / Logout Screen */
+              <div className="embedded-module-shell">
+                <div className="m-nav-header">
+                  <button type="button" className="m-back-btn" onClick={() => setScreen('home')}>
+                    <ArrowLeft size={16} /> 工作台
+                  </button>
+                  <strong style={{ fontSize: 14 }}>我的账号与角色切换</strong>
+                  <span style={{ width: 48 }} />
+                </div>
+
+                <div className="m-body">
+                  {/* Current User Card */}
+                  <div className="m-card" style={{ background: 'linear-gradient(135deg, #0f766e 0%, #0d9488 100%)', color: '#fff', border: 'none' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <div>
+                        <div style={{ fontSize: 17, fontWeight: 800 }}>
+                          {activeUser?.full_name || '--'} <span style={{ fontSize: 12, fontWeight: 500, opacity: 0.9 }}>({activeUser?.employee_no})</span>
+                        </div>
+                        <div style={{ fontSize: 12, opacity: 0.9, marginTop: 4 }}>
+                          {activeUser?.dept_name || '心内科一病区'}
+                        </div>
+                      </div>
+                      <span className="hosp-role-pill">
+                        {activeUser?.role === 'HEAD_NURSE' ? '病区护士长' : activeUser?.role === 'DIRECTOR' ? '护理部领导' : '临床护士'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Quick Switch Typical Roles */}
+                  <div className="m-card">
+                    <div className="m-section-title"><Users size={14} color="#0f766e" /> 一键切换体验角色（免密 SSO）</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
+                      {quickAccounts.map((acc) => (
+                        <button
+                          key={acc.employee_no}
+                          type="button"
+                          className={`btn btn-sm ${activeUser?.employee_no === acc.employee_no ? 'btn-primary' : ''}`}
+                          style={{ justifyContent: 'space-between', padding: '8px 10px' }}
+                          disabled={switching}
+                          onClick={() => performHospitalSSO(acc.employee_no, true)}
+                        >
+                          <span>{acc.full_name}</span>
+                          <span style={{ opacity: 0.85, fontSize: 11 }}>{acc.employee_no}</span>
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="form-group" style={{ marginBottom: 0 }}>
+                      <label style={{ fontSize: 12 }}>或任选全部 18 名在册护士视角：</label>
+                      <select
+                        value={activeUser?.role === 'NURSE' ? activeUser.employee_no : ''}
+                        disabled={switching}
+                        onChange={(e) => {
+                          if (e.target.value) performHospitalSSO(e.target.value, true);
+                        }}
+                      >
+                        <option value="">-- 选择任意一位护士进入个人日历 --</option>
+                        {allNurses.map((n) => (
+                          <option key={n.employee_no} value={n.employee_no}>
+                            {n.employee_no} · {n.full_name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Mode Switch & Logout Actions */}
+                  <div className="m-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      style={{ width: '100%', justifyContent: 'center', padding: '10px 12px' }}
+                      onClick={onExitToPC}
+                    >
+                      <Monitor size={15} /> 切换到 PC 全科工作台视图
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      style={{ width: '100%', justifyContent: 'center', padding: '10px 12px' }}
+                      onClick={onLogout}
+                    >
+                      <LogOut size={15} /> 退出当前账号（返回登录页）
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -275,7 +380,7 @@ export const HospitalAppSimulator: React.FC<Props> = ({
               <Bell size={18} />
               <span>消息</span>
             </button>
-            <button type="button" onClick={() => onToast(`当前已由医院统一认证登录：${activeUser?.full_name} (${activeUser?.employee_no})`)}>
+            <button type="button" className={screen === 'profile' ? 'active' : ''} onClick={() => setScreen('profile')}>
               <UserIcon size={18} />
               <span>我的</span>
             </button>
