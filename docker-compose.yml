@@ -26,7 +26,7 @@ services:
       db:
         condition: service_healthy
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-nurse_admin}:${POSTGRES_PASSWORD:-ChangeMe_StrongPwd_2026!}@db:5432/${POSTGRES_DB:-nurse_schedule}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-nurse_admin}:${POSTGRES_PASSWORD:-ChangeMe_StrongPwd_2026!}@db:5432/${POSTGRES_DB:-nurse_schedule}
       JWT_SECRET: ${JWT_SECRET:-ChangeMe_Random_JWT_Secret_At_Least_32_Chars!}
       JWT_EXPIRE_HOURS: ${JWT_EXPIRE_HOURS:-24}
       SMS_PROVIDER: ${SMS_PROVIDER:-MOCK_HOSPITAL_SMS_GATEWAY}
