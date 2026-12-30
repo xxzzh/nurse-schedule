@@ -536,6 +536,66 @@ th {
   .sim-workspace {
     grid-template-columns: 1fr;
     justify-items: center;
+    padding: 16px 12px;
+  }
+
+  .phone-stage,
+  .sim-side-panel {
+    width: 100%;
+    max-width: 440px;
+  }
+
+  .phone-frame {
+    width: min(396px, 100%);
+  }
+}
+
+/* On real smartphones (<= 600px), render full-bleed native App layout without fake bezel or horizontal overflow */
+@media (max-width: 600px) {
+  html, body {
+    overflow-x: hidden;
+  }
+
+  .sim-workspace {
+    padding: 0;
+    gap: 14px;
+    background: var(--bg);
+  }
+
+  .phone-stage {
+    max-width: 100%;
+  }
+
+  .phone-frame {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    min-height: 100dvh;
+    border-radius: 0;
+    padding: 0;
+    background: var(--bg);
+    box-shadow: none;
+  }
+
+  .phone-status-bar {
+    display: none;
+  }
+
+  .phone-screen {
+    overflow-y: visible;
+  }
+
+  .phone-tabbar {
+    border-radius: 0;
+    position: sticky;
+    bottom: 0;
+    z-index: 20;
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+
+  .sim-side-panel {
+    max-width: 100%;
+    padding: 0 12px 24px;
   }
 }
 
