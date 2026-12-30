@@ -252,9 +252,9 @@ export const HospitalAppSimulator: React.FC<Props> = ({
                 {/* Actual Embedded Calendar Module */}
                 {activeUser && (
                   activeUser.role === 'NURSE' ? (
-                    <MobileNurseCalendar user={activeUser} onToast={onToast} wsTick={wsTick} />
+                    <MobileNurseCalendar key={activeUser.id} user={activeUser} onToast={onToast} wsTick={wsTick} />
                   ) : (
-                    <MobileHeadNurseCalendar user={activeUser} onToast={onToast} wsTick={wsTick} />
+                    <MobileHeadNurseCalendar key={activeUser.id} user={activeUser} onToast={onToast} wsTick={wsTick} />
                   )
                 )}
               </div>

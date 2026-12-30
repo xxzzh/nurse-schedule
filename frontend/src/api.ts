@@ -28,10 +28,37 @@ export async function apiFetch<T>(
     headers['Idempotency-Key'] = options.idempotencyKey;
   }
 
-  const res = await fetch(path, {
-    ...options,
-    headers,
-  });
+  const method = (options.method || 'GET').toUpperCase();
+  const canRetry = method === 'GET' || Boolean(options.idempotencyKey) || path.includes('/sso-exchange');
+  const maxAttempts = canRetry ? 3 : 1;
+
+  let res: Response | null = null;
+  let lastErr: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      res = await fetch(path, {
+        ...options,
+        headers,
+      });
+      if (canRetry && [502, 503, 504].includes(res.status) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350 * attempt));
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 350 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!res) {
+    throw (lastErr instanceof Error ? lastErr : new Error('网络连接中断，请稍后重试'));
+  }
 
   if (!res.ok) {
     let msg = `请求失败 (${res.status})`;

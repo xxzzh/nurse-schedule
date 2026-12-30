@@ -100,22 +100,22 @@ export const MobileHeadNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick
   });
 
   const loadAll = useCallback(async () => {
-    try {
-      const [ns, ps, sw, gov] = await Promise.all([
-        apiFetch<NurseProfileManageItem[]>('/api/v1/manage/nurses'),
-        apiFetch<SchedulePlanSummary[]>('/api/v1/manage/plans'),
-        apiFetch<ManageSwapRequestItem[]>('/api/v1/manage/swap-requests'),
-        apiFetch<GovernanceOverview>('/api/v1/manage/governance'),
-      ]);
-      setNurses(ns);
-      setSwaps(sw);
-      setGovernance(gov);
-      if (ps.length > 0) {
-        const detail = await apiFetch<PlanDetailResponse>(`/api/v1/manage/plans/${ps[0].id}`);
+    const [nsR, psR, swR, govR] = await Promise.allSettled([
+      apiFetch<NurseProfileManageItem[]>('/api/v1/manage/nurses'),
+      apiFetch<SchedulePlanSummary[]>('/api/v1/manage/plans'),
+      apiFetch<ManageSwapRequestItem[]>('/api/v1/manage/swap-requests'),
+      apiFetch<GovernanceOverview>('/api/v1/manage/governance'),
+    ]);
+    if (nsR.status === 'fulfilled') setNurses(nsR.value);
+    if (swR.status === 'fulfilled') setSwaps(swR.value);
+    if (govR.status === 'fulfilled') setGovernance(govR.value);
+    if (psR.status === 'fulfilled' && psR.value.length > 0) {
+      try {
+        const detail = await apiFetch<PlanDetailResponse>(`/api/v1/manage/plans/${psR.value[0].id}`);
         setPlanDetail(detail);
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : '加载排班明细失败');
       }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '加载科室排班失败');
     }
   }, [onToast]);
 

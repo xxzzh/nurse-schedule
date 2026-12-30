@@ -40,18 +40,17 @@ export const NursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [s, sw, lg, nf] = await Promise.all([
+      const [sR, swR, lgR, nfR] = await Promise.allSettled([
         apiFetch<MySlotItem[]>('/api/v1/my/schedule'),
         apiFetch<MySwapRequestItem[]>('/api/v1/my/swap-requests'),
         apiFetch<MyLedgerResponse>('/api/v1/my/ledger'),
         apiFetch<NotificationItem[]>('/api/v1/my/notifications'),
       ]);
-      setSlots(s);
-      setSwaps(sw);
-      setLedger(lg);
-      setNotifs(nf);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '数据加载失败');
+      if (sR.status === 'fulfilled') setSlots(sR.value);
+      else onToast(sR.reason instanceof Error ? sR.reason.message : '排班加载失败');
+      if (swR.status === 'fulfilled') setSwaps(swR.value);
+      if (lgR.status === 'fulfilled') setLedger(lgR.value);
+      if (nfR.status === 'fulfilled') setNotifs(nfR.value);
     } finally {
       setLoading(false);
     }

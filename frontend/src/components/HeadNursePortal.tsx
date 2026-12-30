@@ -111,24 +111,28 @@ export const HeadNursePortal: React.FC<Props> = ({ user, onToast, wsTick }) => {
   const loadCore = useCallback(async () => {
     setLoading(true);
     try {
-      const [ns, ps, sw, gov, dlogs] = await Promise.all([
+      const [nsR, psR, swR, govR, dlogsR] = await Promise.allSettled([
         apiFetch<NurseProfileManageItem[]>('/api/v1/manage/nurses'),
         apiFetch<SchedulePlanSummary[]>('/api/v1/manage/plans'),
         apiFetch<ManageSwapRequestItem[]>('/api/v1/manage/swap-requests'),
         apiFetch<GovernanceOverview>('/api/v1/manage/governance'),
         apiFetch<DispatchLogItem[]>('/api/v1/manage/dispatch-logs'),
       ]);
-      setNurses(ns);
-      setPlans(ps);
-      setSwaps(sw);
-      setGovernance(gov);
-      setDispatchLogs(dlogs);
-      setSelectedPlanId((prev) => {
-        if (prev && ps.some((p) => p.id === prev)) return prev;
-        return ps.length > 0 ? ps[0].id : null;
-      });
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '加载管理数据失败');
+      if (nsR.status === 'fulfilled') setNurses(nsR.value);
+      if (psR.status === 'fulfilled') {
+        const ps = psR.value;
+        setPlans(ps);
+        setSelectedPlanId((prev) => {
+          if (prev && ps.some((p) => p.id === prev)) return prev;
+          return ps.length > 0 ? ps[0].id : null;
+        });
+      }
+      if (swR.status === 'fulfilled') setSwaps(swR.value);
+      if (govR.status === 'fulfilled') setGovernance(govR.value);
+      if (dlogsR.status === 'fulfilled') setDispatchLogs(dlogsR.value);
+      if (nsR.status === 'rejected' && psR.status === 'rejected') {
+        onToast('网络波动，部分管理数据加载失败，请点刷新重试');
+      }
     } finally {
       setLoading(false);
     }

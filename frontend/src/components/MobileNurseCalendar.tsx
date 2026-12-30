@@ -51,18 +51,16 @@ export const MobileNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick }) 
   const [submitting, setSubmitting] = useState(false);
 
   const loadAll = useCallback(async () => {
-    try {
-      const [s, sw, lg, nf] = await Promise.all([
-        apiFetch<MySlotItem[]>('/api/v1/my/schedule'),
-        apiFetch<MySwapRequestItem[]>('/api/v1/my/swap-requests'),
-        apiFetch<MyLedgerResponse>('/api/v1/my/ledger'),
-        apiFetch<NotificationItem[]>('/api/v1/my/notifications'),
-      ]);
+    const [sRes, swRes, lgRes, nfRes] = await Promise.allSettled([
+      apiFetch<MySlotItem[]>('/api/v1/my/schedule'),
+      apiFetch<MySwapRequestItem[]>('/api/v1/my/swap-requests'),
+      apiFetch<MyLedgerResponse>('/api/v1/my/ledger'),
+      apiFetch<NotificationItem[]>('/api/v1/my/notifications'),
+    ]);
+
+    if (sRes.status === 'fulfilled') {
+      const s = sRes.value;
       setSlots(s);
-      setSwaps(sw);
-      setLedger(lg);
-      setNotifs(nf);
-      // Snap selected date to first upcoming shift if today has none
       if (s.length > 0 && !s.some((item) => item.shift_date === todayIso)) {
         const firstActive = s.find((item) => item.status === 'ACTIVE') || s[0];
         if (firstActive) {
@@ -71,14 +69,17 @@ export const MobileNurseCalendar: React.FC<Props> = ({ user, onToast, wsTick }) 
           setViewMonth({ year: d.getFullYear(), month: d.getMonth() });
         }
       }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : '加载个人排班失败');
+    } else {
+      onToast(sRes.reason instanceof Error ? sRes.reason.message : '加载个人排班失败');
     }
+    if (swRes.status === 'fulfilled') setSwaps(swRes.value);
+    if (lgRes.status === 'fulfilled') setLedger(lgRes.value);
+    if (nfRes.status === 'fulfilled') setNotifs(nfRes.value);
   }, [onToast, todayIso]);
 
   useEffect(() => {
     loadAll();
-  }, [loadAll, wsTick]);
+  }, [loadAll, wsTick, user.id]);
 
   const slotByDate = useMemo(() => {
     const map = new Map<string, MySlotItem>();
